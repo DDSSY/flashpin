@@ -968,6 +968,7 @@ impl PinInstance {
                 self.image = raw;
                 self.texture = None;
                 self.effect_preview = None;
+                self.reset_ocr_and_translate_state();
                 self.sync_window_size(ctx);
             }
             self.show_toast("已还原原始贴图");
@@ -980,6 +981,7 @@ impl PinInstance {
             self.image = Arc::new(next);
             self.texture = None;
             self.effect_preview = None;
+            self.reset_ocr_and_translate_state();
             self.sync_window_size(ctx);
             self.show_toast("已套用美化渐变卡片（再次点击可还原）");
         }
@@ -1330,15 +1332,8 @@ impl PinInstance {
         }
     }
 
-    fn apply_image_transform(&mut self, ctx: &egui::Context, next: CapturedImage, toast: &str) {
-        self.view.base_width = next.width.max(1);
-        self.view.base_height = next.height.max(1);
-        self.image = Arc::new(next);
-        self.raw_before_beautify = None;
-        self.beautify_opts.enabled = false;
+    fn reset_ocr_and_translate_state(&mut self) {
         self.pending_auto_redact = false;
-        self.texture = None;
-        self.effect_preview = None;
         self.ocr_state = PinOcrState::Idle;
         self.ocr_rx = None;
         self.show_ocr_panel = false;
@@ -1352,6 +1347,17 @@ impl PinInstance {
         self.inline_tr_running = false;
         self.inline_tr_done = 0;
         self.inline_tr_total = 0;
+    }
+
+    fn apply_image_transform(&mut self, ctx: &egui::Context, next: CapturedImage, toast: &str) {
+        self.view.base_width = next.width.max(1);
+        self.view.base_height = next.height.max(1);
+        self.image = Arc::new(next);
+        self.raw_before_beautify = None;
+        self.beautify_opts.enabled = false;
+        self.texture = None;
+        self.effect_preview = None;
+        self.reset_ocr_and_translate_state();
         self.sync_window_size(ctx);
         self.show_toast(toast);
     }

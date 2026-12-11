@@ -33,7 +33,8 @@ pub struct SensitiveMatch {
 }
 
 /// Scans recognized OCR lines for sensitive secrets/PII (API keys, phones, emails,
-/// ID cards, IPv4 addresses, Luhn-valid bank cards) and returns crop-local `Rect`s ready for redaction.
+/// ID cards, IPv4 addresses, Luhn-valid bank cards, and form-label paired values)
+/// and returns crop-local `Rect`s ready for redaction.
 pub fn detect_sensitive_boxes(result: &OcrResult) -> Vec<SensitiveMatch> {
     let mut matches = Vec::new();
     for line in &result.lines {
@@ -52,6 +53,7 @@ pub fn detect_sensitive_boxes(result: &OcrResult) -> Vec<SensitiveMatch> {
             }
         }
     }
+    detect_label_paired_boxes(result, &mut matches);
     matches
 }
 
@@ -108,7 +110,7 @@ fn scan_line_text(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
     i = 0;
     while i < n {
         if bytes[i].is_ascii_digit() && (i == 0 || !is_ident_boundary_blocking(bytes[i - 1])) {
-            // Check grouped digits (for phone "138 0013 8000" or card "6222 0210 ...")
+            // Check grouped digits (for phone "138 0013 8000", "+86 157...", "0086...", or card "6222 0210 ...")
             if let Some((end, digits_only)) = read_grouped_digits(text, i) {
                 let dlen = digits_only.len();
                 let next_ok = end == n || !is_ident_boundary_blocking(bytes[end]);
@@ -117,10 +119,30 @@ fn scan_line_text(text: &str) -> Vec<(usize, usize, SensitiveKind)> {
                         candidates.push((i, end, SensitiveKind::IdCard, 85));
                     } else if (16..=19).contains(&dlen) && luhn_valid(&digits_only) {
                         candidates.push((i, end, SensitiveKind::BankCard, 80));
+                    } else if dlen == 13
+                        && digits_only.starts_with("86")
+                        && is_valid_cn_phone(&digits_only[2..])
+                    {
+                        let start = if i > 0 && bytes[i - 1] == b'+' {
+                            i - 1
+                        } else {
+                            i
+                        };
+                        candidates.push((start, end, SensitiveKind::Phone, 78));
+                    } else if dlen == 15
+                        && digits_only.starts_with("0086")
+                        && is_valid_cn_phone(&digits_only[4..])
+                    {
+                        candidates.push((i, end, SensitiveKind::Phone, 78));
                     } else if dlen == 11 && is_valid_cn_phone(&digits_only) {
                         candidates.push((i, end, SensitiveKind::Phone, 75));
                     }
                 }
+            }
+
+            // Check hyphenated Chinese landline (e.g. 010-88887777 or 0755-86665555)
+            if let Some(end) = try_parse_cn_landline_span(bytes, i) {
+                candidates.push((i, end, SensitiveKind::Phone, 72));
             }
 
             // Check 18-char CN ID ending with X/x
@@ -298,6 +320,207 @@ fn try_parse_ipv4_span(bytes: &[u8], start: usize) -> Option<usize> {
     Some(pos)
 }
 
+fn try_parse_cn_landline_span(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'0' {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut area_digits = 1usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() && area_digits < 4 {
+        pos += 1;
+        area_digits += 1;
+    }
+    if !(3..=4).contains(&area_digits) || pos >= bytes.len() || bytes[pos] != b'-' {
+        return None;
+    }
+    pos += 1;
+    let mut local_digits = 0usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() && local_digits < 8 {
+        pos += 1;
+        local_digits += 1;
+    }
+    if !(7..=8).contains(&local_digits) {
+        return None;
+    }
+    if pos < bytes.len() && (is_ident_boundary_blocking(bytes[pos]) || bytes[pos] == b'-') {
+        return None;
+    }
+    Some(pos)
+}
+
+fn normalize_form_label(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '*' | '•' | '·' | ':' | '：' | '?' | '？' | 'ⓘ' | '\u{2460}'..='\u{2473}'
+            )
+    });
+    trimmed.to_ascii_lowercase()
+}
+
+fn classify_sensitive_label(raw: &str) -> Option<SensitiveKind> {
+    let norm = normalize_form_label(raw);
+    match norm.as_str() {
+        "证件号码" | "证件号" | "身份证号" | "身份证号码" | "身份证" | "护照号" | "港澳通行证"
+        | "台胞证" | "id number" | "id no" | "ssn" => Some(SensitiveKind::IdCard),
+        "手机" | "手机号" | "手机号码" | "联系电话" | "电话" | "电话号码" | "移动电话" | "座机"
+        | "phone" | "mobile" | "tel" => Some(SensitiveKind::Phone),
+        "银行卡" | "银行卡号" | "卡号" | "银行账号" | "收款账号" | "对公账号" | "card number"
+        | "bank account" => Some(SensitiveKind::BankCard),
+        "邮箱" | "电子邮箱" | "邮件" | "email" | "e-mail" => Some(SensitiveKind::Email),
+        "密码" | "口令" | "密钥" | "私钥" | "accesskey" | "secret" | "secretkey" | "appsecret"
+        | "api key" | "apikey" | "token" | "password" | "passwd" => Some(SensitiveKind::ApiKey),
+        _ => None,
+    }
+}
+
+fn is_plausible_sensitive_value(kind: SensitiveKind, raw_val: &str) -> bool {
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() || classify_sensitive_label(trimmed).is_some() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "-" | "—" | "none" | "null" | "n/a" | "暂无" | "未设置"
+    ) || lower.contains("请输入")
+        || lower.contains("请填写")
+        || lower.contains("yyyy")
+        || lower.contains("mm-dd")
+        || lower.contains("点击查看")
+    {
+        return false;
+    }
+
+    let digit_count = trimmed.bytes().filter(|b| b.is_ascii_digit()).count();
+    let alnum_count = trimmed
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .count();
+    match kind {
+        SensitiveKind::IdCard => digit_count >= 6 || (alnum_count >= 8 && digit_count >= 4),
+        SensitiveKind::Phone => digit_count >= 7,
+        SensitiveKind::BankCard => digit_count >= 10,
+        SensitiveKind::Email => trimmed.contains('@') && trimmed.len() >= 5,
+        SensitiveKind::ApiKey => {
+            let ascii_non_ws = trimmed
+                .bytes()
+                .filter(|b| b.is_ascii() && !b.is_ascii_whitespace())
+                .count();
+            trimmed.chars().count() >= 4 && (ascii_non_ws >= 3 || trimmed.contains('*'))
+        }
+        SensitiveKind::IpAddress => digit_count >= 4 && trimmed.contains('.'),
+    }
+}
+
+fn rect_area(r: Rect) -> i64 {
+    r.width.max(0) as i64 * r.height.max(0) as i64
+}
+
+fn overlaps_existing_half(matches: &[SensitiveMatch], rect: Rect) -> bool {
+    let r_area = rect_area(rect);
+    matches.iter().any(|m| {
+        let ix0 = m.rect.x.max(rect.x);
+        let iy0 = m.rect.y.max(rect.y);
+        let ix1 = (m.rect.x + m.rect.width).min(rect.x + rect.width);
+        let iy1 = (m.rect.y + m.rect.height).min(rect.y + rect.height);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return false;
+        }
+        let inter = (ix1 - ix0) as i64 * (iy1 - iy0) as i64;
+        let min_area = rect_area(m.rect).min(r_area).max(1);
+        inter * 2 >= min_area
+    })
+}
+
+fn detect_label_paired_boxes(result: &OcrResult, matches: &mut Vec<SensitiveMatch>) {
+    // 1. Inline "Label: Value" / "Label：Value" / "Label=Value" on a single line
+    for line in &result.lines {
+        let Some(sep_idx) = line.text.find([':', '：', '=']) else {
+            continue;
+        };
+        let sep_len = line.text[sep_idx..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        let Some(kind) = classify_sensitive_label(&line.text[..sep_idx]) else {
+            continue;
+        };
+        let after = &line.text[sep_idx + sep_len..];
+        let trimmed_start = after.len() - after.trim_start().len();
+        let val_trimmed = after.trim();
+        if !is_plausible_sensitive_value(kind, val_trimmed) {
+            continue;
+        }
+        let val_start = sep_idx + sep_len + trimmed_start;
+        let val_end = val_start + val_trimmed.len();
+        if let Some(rect) = span_byte_range_to_rect(line, val_start, val_end) {
+            if !overlaps_existing_half(matches, rect) {
+                matches.push(SensitiveMatch {
+                    kind,
+                    matched_text: val_trimmed.to_string(),
+                    rect,
+                });
+            }
+        }
+    }
+
+    // 2. Stacked or adjacent form "Label" line paired with separate "Value" line
+    for (i, l) in result.lines.iter().enumerate() {
+        let Some(kind) = classify_sensitive_label(&l.text) else {
+            continue;
+        };
+        let mut best: Option<(f32, usize)> = None;
+        for (j, v) in result.lines.iter().enumerate() {
+            if i == j || !is_plausible_sensitive_value(kind, &v.text) {
+                continue;
+            }
+            let dy = v.rect.y - (l.rect.y + l.rect.height);
+            let max_dy = (l.rect.height * 2.8).max(40.0);
+            let horiz_overlap =
+                (l.rect.x + l.rect.width).min(v.rect.x + v.rect.width) - l.rect.x.max(v.rect.x);
+            let aligned_below = (v.rect.x - l.rect.x).abs() <= (l.rect.width * 1.2).max(48.0)
+                || horiz_overlap > 0.0;
+
+            let candidate_score = if (-4.0..=max_dy).contains(&dy) && aligned_below {
+                Some(dy.max(0.0) + (v.rect.x - l.rect.x).abs() * 0.35)
+            } else {
+                let l_cy = l.rect.y + l.rect.height * 0.5;
+                let v_cy = v.rect.y + v.rect.height * 0.5;
+                let dx = v.rect.x - (l.rect.x + l.rect.width);
+                let max_dx = (l.rect.height * 10.0).max(160.0);
+                if (v_cy - l_cy).abs() <= l.rect.height.max(v.rect.height) * 0.75
+                    && (-4.0..=max_dx).contains(&dx)
+                {
+                    Some(dx.max(0.0) + (v_cy - l_cy).abs() * 2.0)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(score) = candidate_score {
+                if best.is_none_or(|(best_score, _)| score < best_score) {
+                    best = Some((score, j));
+                }
+            }
+        }
+
+        if let Some((_, best_idx)) = best {
+            let v = &result.lines[best_idx];
+            let rect = padded_ocr_rect(v.rect);
+            if !overlaps_existing_half(matches, rect) {
+                matches.push(SensitiveMatch {
+                    kind,
+                    matched_text: v.text.trim().to_string(),
+                    rect,
+                });
+            }
+        }
+    }
+}
+
 fn span_byte_range_to_rect(line: &OcrLine, byte_start: usize, byte_end: usize) -> Option<Rect> {
     if line.text.is_empty() || byte_start >= byte_end || byte_end > line.text.len() {
         return None;
@@ -446,5 +669,83 @@ mod tests {
             .iter()
             .any(|h| h.kind == SensitiveKind::IpAddress && h.matched_text == "192.168.10.24"));
         assert!(!hits.iter().any(|h| h.matched_text == "1.0.0.25"));
+    }
+
+    #[test]
+    fn detects_cn_intl_phone_and_form_label_paired_id_without_false_positives() {
+        let mk_line = |text: &str, x: f32, y: f32, width: f32, height: f32| OcrLine {
+            text: text.to_string(),
+            rect: OcrRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            words: Vec::new(),
+        };
+
+        let res = OcrResult {
+            engine: "paddle-onnx-ocr".into(),
+            language: "multilingual-ppocrv6".into(),
+            angle_deg: None,
+            text: String::new(),
+            lines: vec![
+                // Form layout matching real enterprise HR profile screen
+                mk_line("姓名格式", 519.3, 147.7, 44.3, 15.9),
+                mk_line("姓名合并格式", 519.0, 163.0, 67.0, 16.6),
+                mk_line("证件类型", 754.4, 282.5, 41.2, 15.8),
+                mk_line("Q", 754.4, 297.0, 12.0, 15.0),
+                mk_line("证件号码", 284.8, 329.8, 50.4, 14.1),
+                mk_line("34062164564645646", 284.5, 345.1, 99.0, 14.6),
+                mk_line("生日", 519.0, 330.0, 28.0, 15.0),
+                mk_line("yyyy-MM-dd", 519.0, 345.0, 72.0, 15.0),
+                mk_line("手机", 519.6, 463.3, 34.8, 15.4),
+                mk_line("+8615762805711", 519.5, 478.8, 96.0, 14.6),
+                mk_line("邮箱", 753.6, 463.3, 35.9, 15.5),
+                // Additional phone variants & inline label: value
+                mk_line("备用电话: +86 138-0013-8000", 20.0, 520.0, 220.0, 16.0),
+                mk_line("国际区号 008613900139000", 20.0, 550.0, 220.0, 16.0),
+                mk_line("证件号码：110105199003071234", 20.0, 580.0, 220.0, 16.0),
+                mk_line("座机 0755-86665555", 20.0, 610.0, 160.0, 16.0),
+            ],
+        };
+
+        let hits = detect_sensitive_boxes(&res);
+
+        // +8615762805711 must be detected once (not duplicated by both regex & 手机 label)
+        let intl_phone_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| h.matched_text == "+8615762805711")
+            .collect();
+        assert_eq!(intl_phone_hits.len(), 1);
+        assert_eq!(intl_phone_hits[0].kind, SensitiveKind::Phone);
+
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == SensitiveKind::Phone && h.matched_text == "+86 138-0013-8000"));
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == SensitiveKind::Phone && h.matched_text == "008613900139000"));
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == SensitiveKind::Phone && h.matched_text == "0755-86665555"));
+
+        // 17-digit test ID under 证件号码 must be paired via form label
+        assert!(hits
+            .iter()
+            .any(|h| h.kind == SensitiveKind::IdCard && h.matched_text == "34062164564645646"));
+
+        // Inline label: value must redact the value only
+        let inline_id = hits
+            .iter()
+            .find(|h| h.matched_text == "110105199003071234")
+            .expect("inline ID match");
+        assert!(inline_id.rect.x > 60);
+
+        // Negative controls must NOT trigger false positives
+        assert!(!hits.iter().any(|h| h.matched_text == "姓名合并格式"));
+        assert!(!hits.iter().any(|h| h.matched_text == "yyyy-MM-dd"));
+        assert!(!hits.iter().any(|h| h.matched_text == "Q"));
+        assert!(!hits.iter().any(|h| h.matched_text == "邮箱"));
     }
 }
