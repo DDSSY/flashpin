@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eframe::egui;
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Response, RichText, Sense,
@@ -9,6 +11,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 
@@ -744,6 +747,41 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+}
+
+/// Low-memory `wgpu` configuration: prefers integrated GPU (`LowPower`) and `MemoryUsage` heaps
+/// to avoid waking discrete GPUs or pre-allocating large DX12 driver/allocator pools.
+pub(crate) fn low_memory_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        wgpu::DeviceDescriptor {
+            label: Some("flashpin low-memory wgpu device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..base_limits
+            },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    });
+    eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
+/// Hints Windows to trim excess clean/unused working-set pages for the current process.
+pub(crate) fn trim_process_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ fn default_intra_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (cores / 2).clamp(4, 8)
+    (cores / 2).clamp(2, 6)
 }
 
 /// Configuration for offline high-accuracy PaddleOCR (PP-OCRv4/v5) via `ort` (`load-dynamic`).
@@ -466,6 +466,8 @@ fn build_session(
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_memory_pattern(false)?
                 .with_parallel_execution(false)?
+                .with_inter_threads(1)?
+                .with_intra_threads(intra_threads)?
                 .with_execution_providers([ort::ep::DirectML::default().build()])?;
             builder.commit_from_file(model_path)
         })();
@@ -476,6 +478,8 @@ fn build_session(
     let res: ort::Result<Session> = (|| {
         let mut builder = Session::builder(env)?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_parallel_execution(false)?
+            .with_inter_threads(1)?
             .with_intra_threads(intra_threads)?;
         builder.commit_from_file(model_path)
     })();

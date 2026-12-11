@@ -2,16 +2,19 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use capture::CapturedImage;
 use ocr::{OcrEngine, OcrError, OcrResult};
 use serde::{Deserialize, Serialize};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 use crate::{build_ocr_engine, OcrEngineKind};
+
+const OCR_IDLE_UNLOAD_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServerLockInfo {
@@ -59,13 +62,24 @@ fn generate_token() -> String {
     format!("{mixed:032x}")
 }
 
-/// Keeps a background loopback TCP server holding an already-initialized `OcrEngine`
-/// so spawned `--snip` / `--pin` / `--ocr` processes get warm sub-second inference.
+struct OcrEngineSlot {
+    engine: Option<Arc<dyn OcrEngine>>,
+    last_used: Instant,
+    pinned: bool,
+}
+
+type SharedEngineSlot = Arc<(Mutex<OcrEngineSlot>, Condvar)>;
+
+/// Keeps a background loopback TCP server holding an on-demand `OcrEngine` pool
+/// so consecutive OCR calls get warm sub-second inference, while unloading idle
+/// ONNX/DirectML sessions automatically to keep background memory minimal.
 pub(crate) struct OcrServerGuard {
     port: u16,
     lock_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    slot_cond: SharedEngineSlot,
     handle: Option<JoinHandle<()>>,
+    reaper_handle: Option<JoinHandle<()>>,
 }
 
 impl OcrServerGuard {
@@ -84,6 +98,24 @@ impl OcrServerGuard {
         lang: Option<String>,
         prewarmed_override: Option<Arc<dyn OcrEngine>>,
     ) -> Result<Self> {
+        Self::start_with_lock_and_ttl(
+            lock_path,
+            default_engine,
+            models_dir,
+            lang,
+            prewarmed_override,
+            OCR_IDLE_UNLOAD_TTL,
+        )
+    }
+
+    fn start_with_lock_and_ttl(
+        lock_path: PathBuf,
+        default_engine: OcrEngineKind,
+        models_dir: Option<PathBuf>,
+        lang: Option<String>,
+        prewarmed_override: Option<Arc<dyn OcrEngine>>,
+        idle_ttl: Duration,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(false)?;
@@ -99,30 +131,68 @@ impl OcrServerGuard {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
-        let engine_cell: Arc<OnceLock<std::result::Result<Arc<dyn OcrEngine>, String>>> =
-            Arc::new(OnceLock::new());
-        if let Some(eng) = prewarmed_override {
-            let _ = engine_cell.set(Ok(eng));
-        } else {
-            // Warm up default engine immediately on background thread so first user snip is fast.
-            let warm_cell = Arc::clone(&engine_cell);
-            let mdir = models_dir.clone();
-            let l = lang.clone();
-            thread::spawn(move || {
-                let _ = warm_cell.get_or_init(|| {
-                    build_ocr_engine(default_engine, l.as_deref(), mdir.as_deref())
-                        .map(Arc::from)
-                        .map_err(|e| e.to_string())
-                });
-            });
-        }
+        let pinned = prewarmed_override.is_some();
+        let slot_cond: SharedEngineSlot = Arc::new((
+            Mutex::new(OcrEngineSlot {
+                engine: prewarmed_override,
+                last_used: Instant::now(),
+                pinned,
+            }),
+            Condvar::new(),
+        ));
 
+        let reaper_shutdown = Arc::clone(&shutdown);
+        let reaper_slot = Arc::clone(&slot_cond);
+        let reaper_handle = thread::Builder::new()
+            .name("flashpin-ocr-reaper".into())
+            .spawn(move || {
+                let (lock, cond) = &*reaper_slot;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                while !reaper_shutdown.load(Ordering::Acquire) {
+                    if guard.engine.is_none() || guard.pinned {
+                        guard = match cond.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        continue;
+                    }
+                    let elapsed = guard.last_used.elapsed();
+                    if elapsed >= idle_ttl {
+                        let dropped = guard.engine.take();
+                        drop(guard);
+                        drop(dropped);
+                        unsafe {
+                            let _ = SetProcessWorkingSetSize(
+                                GetCurrentProcess(),
+                                usize::MAX,
+                                usize::MAX,
+                            );
+                        }
+                        guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    } else {
+                        let wait_for = (idle_ttl - elapsed).max(Duration::from_millis(5));
+                        guard = match cond.wait_timeout(guard, wait_for) {
+                            Ok((g, _)) => g,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            })
+            .ok();
+
+        let srv_slot = Arc::clone(&slot_cond);
         let handle = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 if shutdown_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let cell = Arc::clone(&engine_cell);
+                let slot_ref = Arc::clone(&srv_slot);
                 let expected_tok = token.clone();
                 let mdir = models_dir.clone();
                 let l = lang.clone();
@@ -130,7 +200,7 @@ impl OcrServerGuard {
                     stream,
                     &expected_tok,
                     default_engine,
-                    &cell,
+                    &slot_ref,
                     mdir.as_deref(),
                     l.as_deref(),
                 );
@@ -141,7 +211,9 @@ impl OcrServerGuard {
             port,
             lock_path,
             shutdown,
+            slot_cond,
             handle: Some(handle),
+            reaper_handle,
         })
     }
 }
@@ -149,6 +221,7 @@ impl OcrServerGuard {
 impl Drop for OcrServerGuard {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.slot_cond.1.notify_all();
         let _ = std::fs::remove_file(&self.lock_path);
         // Wake blocking `listener.accept()`.
         let _ = TcpStream::connect_timeout(
@@ -158,6 +231,12 @@ impl Drop for OcrServerGuard {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.reaper_handle.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut guard) = self.slot_cond.0.lock() {
+            guard.engine = None;
+        }
     }
 }
 
@@ -165,7 +244,7 @@ fn handle_client(
     mut stream: TcpStream,
     expected_token: &str,
     default_engine: OcrEngineKind,
-    engine_cell: &OnceLock<std::result::Result<Arc<dyn OcrEngine>, String>>,
+    slot_cond: &SharedEngineSlot,
     models_dir: Option<&Path>,
     lang: Option<&str>,
 ) {
@@ -204,22 +283,40 @@ fn handle_client(
         };
 
         let reuse_prewarmed = requested_kind == default_engine
-            || (default_engine == OcrEngineKind::Auto
-                && requested_kind == OcrEngineKind::Paddle
-                && engine_cell
-                    .get()
-                    .and_then(|r| r.as_ref().ok())
-                    .is_some_and(|e| e.name() == "paddle-onnx-ocr"));
+            || (default_engine == OcrEngineKind::Auto && requested_kind == OcrEngineKind::Paddle)
+            || (default_engine == OcrEngineKind::Paddle && requested_kind == OcrEngineKind::Auto);
 
         if reuse_prewarmed {
-            let eng = engine_cell
-                .get_or_init(|| {
-                    build_ocr_engine(default_engine, lang, models_dir)
-                        .map(Arc::from)
-                        .map_err(|e| e.to_string())
-                })
-                .as_ref()
-                .map_err(|msg| anyhow!("{msg}"))?;
+            let (lock, cond) = &**slot_cond;
+            let cached = {
+                let mut guard = lock
+                    .lock()
+                    .map_err(|_| anyhow!("ocr server lock poisoned"))?;
+                if let Some(eng) = guard.engine.as_ref().cloned() {
+                    guard.last_used = Instant::now();
+                    Some(eng)
+                } else {
+                    None
+                }
+            };
+            let eng = if let Some(eng) = cached {
+                eng
+            } else {
+                let built: Arc<dyn OcrEngine> =
+                    Arc::from(build_ocr_engine(default_engine, lang, models_dir)?);
+                let mut guard = lock
+                    .lock()
+                    .map_err(|_| anyhow!("ocr server lock poisoned"))?;
+                if let Some(existing) = guard.engine.as_ref().cloned() {
+                    guard.last_used = Instant::now();
+                    existing
+                } else {
+                    guard.engine = Some(Arc::clone(&built));
+                    guard.last_used = Instant::now();
+                    cond.notify_all();
+                    built
+                }
+            };
             Ok(eng.recognize(&img)?)
         } else {
             let eng = build_ocr_engine(requested_kind, lang, models_dir)?;
@@ -352,6 +449,44 @@ mod tests {
             .unwrap();
         assert_eq!(res.engine, "mock-warm-ocr");
         assert_eq!(res.text, "ok 16x12");
+
+        drop(guard);
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn ocr_server_unloads_engine_after_idle_ttl() {
+        let lock_path =
+            std::env::temp_dir().join(format!("flashpin_ocr_ttl_test_{}.json", std::process::id()));
+        let guard = OcrServerGuard::start_with_lock_and_ttl(
+            lock_path.clone(),
+            OcrEngineKind::Auto,
+            None,
+            None,
+            None,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+
+        {
+            let (lock, cond) = &*guard.slot_cond;
+            let mut slot = lock.lock().unwrap();
+            assert!(slot.engine.is_none());
+            slot.engine = Some(Arc::new(MockEngine));
+            slot.last_used = Instant::now();
+            cond.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            if guard.slot_cond.0.lock().unwrap().engine.is_none() {
+                cleared = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cleared, "idle OCR engine should auto-unload after TTL");
 
         drop(guard);
         assert!(!lock_path.exists());

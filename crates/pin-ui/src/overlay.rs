@@ -51,6 +51,8 @@ use crate::state::{
 };
 use crate::theme::{self, ButtonTone};
 
+const HOST_IDLE_EXIT_TTL: Duration = Duration::from_secs(90);
+
 #[derive(Default)]
 enum TranslateState {
     #[default]
@@ -413,6 +415,7 @@ struct SnipOverlayApp {
     host_window_hidden: bool,
     dormant_frames_rendered: u8,
     wake_reveal_frames: u8,
+    dormant_idle_since: Option<Instant>,
     pin_handoff: Option<(Arc<AtomicU8>, Instant)>,
     host_rx: Option<Receiver<HostSignal>>,
     host_pin_callbacks: Option<PinHostCallbacks>,
@@ -455,7 +458,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
 
     let native_options = eframe::NativeOptions {
         viewport,
-        wgpu_options: Default::default(),
+        wgpu_options: crate::theme::low_memory_wgpu_options(),
         ..Default::default()
     };
 
@@ -593,6 +596,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
                 host_window_hidden: false,
                 dormant_frames_rendered: 0,
                 wake_reveal_frames: 0,
+                dormant_idle_since: None,
                 pin_handoff: None,
                 host_rx: None,
                 host_pin_callbacks: None,
@@ -645,7 +649,7 @@ pub fn run_prewarmed_snip_host(
 
     let native_options = eframe::NativeOptions {
         viewport,
-        wgpu_options: Default::default(),
+        wgpu_options: crate::theme::low_memory_wgpu_options(),
         ..Default::default()
     };
 
@@ -750,6 +754,7 @@ pub fn run_prewarmed_snip_host(
                 host_window_hidden: false,
                 dormant_frames_rendered: 0,
                 wake_reveal_frames: 2,
+                dormant_idle_since: Some(Instant::now()),
                 pin_handoff: None,
                 host_rx: Some(rx),
                 host_pin_callbacks: Some(pin_callbacks),
@@ -875,6 +880,7 @@ impl SnipOverlayApp {
 
     fn spawn_hosted_pin(&mut self, ctx: &egui::Context, opts: PinWindowOptions) -> Arc<AtomicU8> {
         let was_empty = self.hosted_pins.is_empty();
+        self.dormant_idle_since = None;
         self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
         let pin_id = self.next_pin_id;
         let title = format!("闪贴 · 贴图 #{pin_id}");
@@ -942,7 +948,7 @@ impl SnipOverlayApp {
                 }
                 if guard.wants_close() {
                     let (image, pos, note_text, group) = guard.snapshot_for_restore();
-                    if self.closed_pins.len() >= 8 {
+                    if self.closed_pins.len() >= 4 {
                         self.closed_pins.pop_front();
                     }
                     self.closed_pins.push_back(ClosedPinSnapshot {
@@ -957,6 +963,10 @@ impl SnipOverlayApp {
             }
             true
         });
+        if self.hosted_pins.is_empty() && self.dormant {
+            self.dormant_idle_since.get_or_insert_with(Instant::now);
+            theme::trim_process_working_set();
+        }
         for g in toggle_groups {
             self.toggle_pin_group(g);
         }
@@ -1063,6 +1073,7 @@ impl SnipOverlayApp {
                     self.active_tool = None;
                     self.status_note = None;
                     self.dormant = false;
+                    self.dormant_idle_since = None;
                     self.host_window_hidden = false;
                     self.applied_bounds = true;
                     self.wake_reveal_frames = 0;
@@ -1109,6 +1120,7 @@ impl SnipOverlayApp {
         self.dormant_frames_rendered = 2;
         self.wake_reveal_frames = 2;
         self.texture = None;
+        self.preconverted_rgba = None;
         self.clear_selection_extras();
         self.mode = SelectionMode::Hovering;
         self.selected_rect = None;
@@ -1120,6 +1132,12 @@ impl SnipOverlayApp {
         self.status_note = None;
         if let Ok(dummy) = CapturedImage::new_filled(1, 1, [0, 0, 0, 255]) {
             self.screenshot = Arc::new(dummy);
+        }
+        if self.hosted_pins.is_empty() {
+            self.dormant_idle_since = Some(Instant::now());
+            theme::trim_process_working_set();
+        } else {
+            self.dormant_idle_since = None;
         }
     }
 
@@ -3771,7 +3789,14 @@ impl eframe::App for SnipOverlayApp {
         if self.host_mode {
             let _ = self.poll_host_signal(ctx);
             if self.dormant && self.hosted_pins.is_empty() {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                let idle_since = self.dormant_idle_since.get_or_insert_with(Instant::now);
+                if idle_since.elapsed() >= HOST_IDLE_EXIT_TTL {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_millis(1000));
+            } else {
+                self.dormant_idle_since = None;
             }
         }
     }
@@ -3788,7 +3813,12 @@ impl eframe::App for SnipOverlayApp {
             if self.dormant_frames_rendered >= 2 {
                 self.hide_host_dormant(&ctx);
                 if self.hosted_pins.is_empty() {
-                    ctx.request_repaint_after(Duration::from_millis(250));
+                    let idle_since = self.dormant_idle_since.get_or_insert_with(Instant::now);
+                    if idle_since.elapsed() >= HOST_IDLE_EXIT_TTL {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(1000));
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Result};
 use capture::enumerate_monitors;
@@ -27,8 +27,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass,
-    SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    SetProcessInformation, SetProcessWorkingSetSize, ABOVE_NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -121,6 +122,7 @@ struct TrayState {
     _restore_pin_hk: Option<RegisteredHotkey>,
     ocr_server: Option<OcrServerGuard>,
     snip_host_child: Option<std::process::Child>,
+    last_host_spawn: Option<Instant>,
     last_cfg_mtime: Option<SystemTime>,
     taskbar_created_msg: u32,
     nid: NOTIFYICONDATAW,
@@ -375,8 +377,8 @@ pub(crate) fn run_tray(config: TrayConfig) -> Result<()> {
         config.models_dir.as_ref(),
         config.lang.as_ref(),
     );
-    let snip_host_child =
-        spawn_snip_host_child(config.models_dir.as_deref(), config.lang.as_deref()).ok();
+    // Keep background footprint tiny: launch `--snip-host` on first capture/pin instead of at boot.
+    let snip_host_child = None;
 
     TRAY_STATE.with(|cell| {
         *cell.borrow_mut() = Some(TrayState {
@@ -399,6 +401,7 @@ pub(crate) fn run_tray(config: TrayConfig) -> Result<()> {
             _restore_pin_hk: restore_pin_hk,
             ocr_server,
             snip_host_child,
+            last_host_spawn: None,
             last_cfg_mtime: read_cfg_mtime(),
             taskbar_created_msg,
             nid,
@@ -406,6 +409,10 @@ pub(crate) fn run_tray(config: TrayConfig) -> Result<()> {
             active_menu_hwnd: None,
         });
     });
+
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 
     let _cleanup = TrayCleanupGuard {
         hwnd,
@@ -658,22 +665,50 @@ fn launch_snip_from_state(auto_ocr: bool) {
         if snip_host::try_trigger_prewarmed_snip(auto_ocr, engine) {
             return;
         }
-        // Fallback to cold spawn + respawn prewarmed host for next capture.
-        TRAY_STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                let alive = st
-                    .snip_host_child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok())
-                    .is_some_and(|s| s.is_none());
-                if !alive {
-                    st.snip_host_child =
-                        spawn_snip_host_child(st.models_dir.as_deref(), st.lang.as_deref()).ok();
+        enum LaunchOutcome {
+            Debounced,
+            SpawnedHost,
+            FailedHost,
+        }
+        let outcome = TRAY_STATE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(st) = guard.as_mut() else {
+                return LaunchOutcome::FailedHost;
+            };
+            let alive = st
+                .snip_host_child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok())
+                .is_some_and(|s| s.is_none());
+            if alive
+                && st
+                    .last_host_spawn
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+            {
+                return LaunchOutcome::Debounced;
+            }
+            if !alive {
+                st.snip_host_child = None;
+            }
+            match spawn_snip_host_child(
+                st.models_dir.as_deref(),
+                st.lang.as_deref(),
+                Some((auto_ocr, engine)),
+            ) {
+                Ok(child) => {
+                    st.snip_host_child = Some(child);
+                    st.last_host_spawn = Some(Instant::now());
+                    LaunchOutcome::SpawnedHost
                 }
+                Err(_) => LaunchOutcome::FailedHost,
             }
         });
-        if let Err(e) = spawn_snip_child(auto_ocr, engine, models_dir.as_deref(), lang.as_deref()) {
-            eprintln!("Error launching snip overlay from tray: {e}");
+        if matches!(outcome, LaunchOutcome::FailedHost) {
+            if let Err(e) =
+                spawn_snip_child(auto_ocr, engine, models_dir.as_deref(), lang.as_deref())
+            {
+                eprintln!("Error launching snip overlay from tray: {e}");
+            }
         }
     }
 }

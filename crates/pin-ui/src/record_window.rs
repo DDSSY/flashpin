@@ -315,7 +315,7 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
 
     let native_options = eframe::NativeOptions {
         viewport,
-        wgpu_options: Default::default(),
+        wgpu_options: crate::theme::low_memory_wgpu_options(),
         ..Default::default()
     };
 

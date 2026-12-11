@@ -128,6 +128,9 @@ enum Command {
     SnipHost {
         models_dir: Option<PathBuf>,
         lang: Option<String>,
+        initial_snip: bool,
+        auto_ocr: bool,
+        engine: OcrEngineKind,
     },
 }
 
@@ -184,9 +187,17 @@ fn main() -> Result<()> {
             engine.unwrap_or_else(|| app_cfg.ocr_engine_kind()),
             no_clipboard,
         )?,
-        Command::SnipHost { models_dir, lang } => {
-            snip_host::run_snip_host_process(models_dir, lang)?
-        }
+        Command::SnipHost {
+            models_dir,
+            lang,
+            initial_snip,
+            auto_ocr,
+            engine,
+        } => snip_host::run_snip_host_process(
+            models_dir,
+            lang,
+            initial_snip.then_some((auto_ocr, engine)),
+        )?,
         Command::Capture {
             output,
             rect,
@@ -485,6 +496,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "--snip-host" => {
             let mut models_dir = None;
             let mut lang = None;
+            let mut initial_snip = false;
+            let mut auto_ocr = false;
+            let mut engine = OcrEngineKind::Auto;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -502,11 +516,26 @@ fn parse_args(args: &[String]) -> Result<Command> {
                             .ok_or_else(|| anyhow!("missing value for --lang"))?;
                         lang = Some(val.clone());
                     }
+                    "--initial-snip" => initial_snip = true,
+                    "--auto-ocr" => auto_ocr = true,
+                    "--engine" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("missing value for --engine"))?;
+                        engine = parse_ocr_engine(val)?;
+                    }
                     other => bail!("unknown option '{other}'"),
                 }
                 i += 1;
             }
-            Ok(Command::SnipHost { models_dir, lang })
+            Ok(Command::SnipHost {
+                models_dir,
+                lang,
+                initial_snip,
+                auto_ocr,
+                engine,
+            })
         }
         "--snip" => {
             let mut output = None;
@@ -2032,10 +2061,23 @@ pub(crate) fn spawn_history_child() -> Result<()> {
 pub(crate) fn spawn_snip_host_child(
     models_dir: Option<&Path>,
     lang: Option<&str>,
+    initial_snip: Option<(bool, OcrEngineKind)>,
 ) -> Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--snip-host");
+    if let Some((auto_ocr, engine_kind)) = initial_snip {
+        cmd.arg("--initial-snip");
+        if auto_ocr {
+            cmd.arg("--auto-ocr");
+        }
+        let engine_arg = match engine_kind {
+            OcrEngineKind::Auto => "auto",
+            OcrEngineKind::Paddle => "paddle",
+            OcrEngineKind::Windows => "windows",
+        };
+        cmd.arg("--engine").arg(engine_arg);
+    }
     if let Some(dir) = models_dir {
         cmd.arg("--models-dir").arg(dir);
     }

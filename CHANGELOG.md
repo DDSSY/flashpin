@@ -4,6 +4,21 @@
 
 ---
 
+## [v2.1.0] - 2026-12-11
+
+### 性能与内存深度优化 (Background Memory & Resource Optimization)
+- **后台空载内存暴降 >99%**：
+  - 改造前后台双进程常驻 **376.9 MB 工作集 / 538.0 MB 私有提交 / 100 线程**；优化后日常托盘空载仅占 **~1.1 MB 工作集 / ~2.9 MB 私有提交 / 6 线程**。
+- **`--snip-host` 按需拉起与 90 秒空闲自动退出**：
+  - 托盘启动时不再预先驻留隐藏的截图宿主进程，改为首次触发截图/贴图时以 `--snip-host --initial-snip` 按需拉起并在创建窗口前第一时间冻结当前桌面，兼顾首帧瞬态捕获与同进程零闪烁贴图交接；无活动贴图且空闲 90 秒后优雅退出并完整释放 GPU/DX12/字体资源，90 秒内连续截图仍可毫秒级唤醒。
+  - 移除 `--snip-host` 启动时无条件的 `warm_wgc_worker()` 空载 D3D11/WinRT 预热，休眠期同步清理 `preconverted_rgba` 缓存并收紧回溯队列上限。
+- **共享 OCR 推理池改为“懒加载 + 3 分钟空闲自动卸载”**：
+  - `OcrServerGuard` 不再在开机时预先加载 ONNX Runtime 与 PP-OCRv6 模型，改为首次 OCR 请求时按需加载；连续识别保持毫秒级热缓存，空闲 3 分钟后自动卸载 ONNX/DirectML 会话并裁剪工作集；同时将 `inter_threads` 固定为 `1`、收敛 `intra_threads` 上限。
+- **全窗口低内存 `wgpu` 配置与工作集回收**：
+  - 全量 UI 窗口统一配置 `MemoryHints::MemoryUsage` 与 `PowerPreference::LowPower`，显著削减 DX12 内存池预留，并在托盘空闲、宿主休眠及 OCR 卸载后主动调用 `SetProcessWorkingSetSize` 回收冗余页面。
+
+---
+
 ## [v2.0.0] - 2026-12-11
 
 ### 重大更新 (Major Features & UI Redesign)

@@ -153,7 +153,7 @@ pub fn run_settings_window(
 
     let native_options = eframe::NativeOptions {
         viewport,
-        wgpu_options: Default::default(),
+        wgpu_options: crate::theme::low_memory_wgpu_options(),
         ..Default::default()
     };
 
@@ -683,8 +683,8 @@ impl SettingsApp {
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
-                "托盘后台常驻预热 PP-OCRv6",
-                "提前加载 ONNX 推理会话实现毫秒级出字（约多占 180 MB 内存）",
+                "托盘共享 OCR 推理池（空闲自动释放）",
+                "首次 OCR 后缓存 PP-OCRv6 会话实现连续识别秒出字，空闲 3 分钟自动卸载回收内存",
                 &mut self.draft.resident_ocr,
             );
             theme::hairline_divider_inset(ui, 38.0);

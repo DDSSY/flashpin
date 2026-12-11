@@ -88,7 +88,7 @@ pub fn run_history_window(
 
     let native_options = eframe::NativeOptions {
         viewport,
-        wgpu_options: Default::default(),
+        wgpu_options: crate::theme::low_memory_wgpu_options(),
         ..Default::default()
     };
 

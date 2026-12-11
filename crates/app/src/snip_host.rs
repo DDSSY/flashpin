@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
-use capture::{capture_virtual_desktop_fast, warm_wgc_worker, CaptureBackend, CapturedImage, Rect};
+use capture::{capture_virtual_desktop_fast, CaptureBackend, CapturedImage, Rect};
 use ocr::OcrEngine;
 use pin_ui::{
     run_prewarmed_snip_host, EguiContext, HostSignal, PinWindowOptions, SnipAction, SnipTrigger,
@@ -80,10 +80,44 @@ impl Drop for HostLockCleanup {
     }
 }
 
-/// Runs the hidden pre-warmed DX12/winit/egui snip overlay host process (`--snip-host`).
+fn build_snip_trigger(
+    auto_ocr: bool,
+    engine_kind: OcrEngineKind,
+    models_dir: Option<&Path>,
+    lang: Option<&str>,
+) -> Result<SnipTrigger> {
+    let cfg = crate::config::AppConfig::load();
+    let (screenshot, desktop_rect) =
+        capture_virtual_desktop_fast(CaptureBackend::Auto, cfg.capture_cursor)?;
+    let preconverted_rgba = Some(screenshot.to_rgba());
+    let ocr_engine: Arc<dyn OcrEngine> = Arc::new(LazyOcrEngine::new(
+        engine_kind,
+        models_dir.map(Path::to_path_buf),
+        lang.map(str::to_string),
+    ));
+    let last_rect = cfg
+        .last_snip_rect
+        .map(|r| Rect::new(r[0], r[1], r[2], r[3]));
+    Ok(SnipTrigger {
+        screenshot,
+        preconverted_rgba,
+        desktop_rect,
+        auto_ocr,
+        ocr_engine: Some(ocr_engine),
+        last_rect,
+        default_watermark: cfg.default_watermark(),
+        on_translate_text: Some(crate::make_translate_cb()),
+        on_translate_stream: Some(crate::make_translate_stream_cb()),
+    })
+}
+
+/// Runs the on-demand DX12/winit/egui snip overlay host process (`--snip-host`).
+/// When `initial_snip` is provided, captures and freezes the desktop immediately before
+/// creating the UI so the first frame presents instantaneously and pins hand off in-process.
 pub(crate) fn run_snip_host_process(
     models_dir: Option<PathBuf>,
     lang: Option<String>,
+    initial_snip: Option<(bool, OcrEngineKind)>,
 ) -> Result<()> {
     unsafe {
         let state = PROCESS_POWER_THROTTLING_STATE {
@@ -100,9 +134,22 @@ pub(crate) fn run_snip_host_process(
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
 
-    warm_wgc_worker();
-
     let (tx, rx) = mpsc::channel::<HostSignal>();
+    if let Some((auto_ocr, engine_kind)) = initial_snip {
+        match build_snip_trigger(
+            auto_ocr,
+            engine_kind,
+            models_dir.as_deref(),
+            lang.as_deref(),
+        ) {
+            Ok(trig) => {
+                let _ = tx.send(HostSignal::Trigger(trig));
+            }
+            Err(e) => {
+                eprintln!("initial snip trigger capture failed: {e}");
+            }
+        }
+    }
     let wake_ctx: Arc<Mutex<Option<EguiContext>>> = Arc::new(Mutex::new(None));
     let (guard, _listener_thread) = start_listener_with_lock(
         lock_file_path(),
@@ -222,31 +269,12 @@ fn start_listener_with_lock(
                 "SNIP" => {
                     let auto_ocr = parts.get(2).copied() == Some("1");
                     let engine_kind = parse_engine_str(parts.get(3).copied().unwrap_or("auto"));
-                    let trig_res: Result<SnipTrigger> = (|| {
-                        let cfg = crate::config::AppConfig::load();
-                        let (screenshot, desktop_rect) =
-                            capture_virtual_desktop_fast(CaptureBackend::Auto, cfg.capture_cursor)?;
-                        let preconverted_rgba = Some(screenshot.to_rgba());
-                        let ocr_engine: Arc<dyn OcrEngine> = Arc::new(LazyOcrEngine::new(
-                            engine_kind,
-                            models_dir.clone(),
-                            lang.clone(),
-                        ));
-                        let last_rect = cfg
-                            .last_snip_rect
-                            .map(|r| Rect::new(r[0], r[1], r[2], r[3]));
-                        Ok(SnipTrigger {
-                            screenshot,
-                            preconverted_rgba,
-                            desktop_rect,
-                            auto_ocr,
-                            ocr_engine: Some(ocr_engine),
-                            last_rect,
-                            default_watermark: cfg.default_watermark(),
-                            on_translate_text: Some(crate::make_translate_cb()),
-                            on_translate_stream: Some(crate::make_translate_stream_cb()),
-                        })
-                    })();
+                    let trig_res = build_snip_trigger(
+                        auto_ocr,
+                        engine_kind,
+                        models_dir.as_deref(),
+                        lang.as_deref(),
+                    );
                     match trig_res {
                         Ok(trig) => {
                             if tx.send(HostSignal::Trigger(trig)).is_ok() {
