@@ -362,6 +362,7 @@ struct SnipOverlayApp {
     visual_parent_rect: Option<Rect>,
     selected_rect: Option<Rect>,
     last_hover_px: Option<(i32, i32)>,
+    hover_scroll_locked_at: Option<(i32, i32)>,
     color_format: ColorFormat,
     prev_shift_down: bool,
 
@@ -546,6 +547,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
                 visual_parent_rect: None,
                 selected_rect: None,
                 last_hover_px: None,
+                hover_scroll_locked_at: None,
                 color_format: ColorFormat::Hex,
                 prev_shift_down: false,
                 annotations: AnnotationStack::new(),
@@ -704,6 +706,7 @@ pub fn run_prewarmed_snip_host(
                 visual_parent_rect: None,
                 selected_rect: None,
                 last_hover_px: None,
+                hover_scroll_locked_at: None,
                 color_format: ColorFormat::Hex,
                 prev_shift_down: false,
                 annotations: AnnotationStack::new(),
@@ -1070,6 +1073,7 @@ impl SnipOverlayApp {
                     self.hovered_region = None;
                     self.hovered_label.clear();
                     self.last_hover_px = None;
+                    self.hover_scroll_locked_at = None;
                     self.active_tool = None;
                     self.status_note = None;
                     self.dormant = false;
@@ -1128,6 +1132,7 @@ impl SnipOverlayApp {
         self.hovered_label.clear();
         self.visual_parent_rect = None;
         self.last_hover_px = None;
+        self.hover_scroll_locked_at = None;
         self.active_tool = None;
         self.status_note = None;
         if let Ok(dummy) = CapturedImage::new_filled(1, 1, [0, 0, 0, 255]) {
@@ -1197,6 +1202,21 @@ impl SnipOverlayApp {
             *guard = action;
         }
         ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn apply_hovered_region(&mut self, hit: &region_detect::DetectedRegion, screen_pt: Point) {
+        let origin = Point::new(self.desktop_rect.x, self.desktop_rect.y);
+        if hit.rect.width >= 480 && hit.rect.height >= 340 {
+            if let Some(vis) = detect_visual_box_at(&self.screenshot, origin, screen_pt, hit.rect) {
+                self.visual_parent_rect = Some(hit.rect);
+                self.hovered_region = self.screen_rect_to_image_local(vis);
+                self.hovered_label = format!("{} · 视觉框", format_hover_label(hit));
+                return;
+            }
+        }
+        self.visual_parent_rect = None;
+        self.hovered_region = self.screen_rect_to_image_local(hit.rect);
+        self.hovered_label = format_hover_label(hit);
     }
 
     fn sel_screen_rect(&self, sel: Rect) -> Rect {
@@ -3953,30 +3973,20 @@ impl eframe::App for SnipOverlayApp {
                     .or_else(|| ptr_px.map(|(px, py)| self.image_px_to_screen_point((px, py))));
 
                 if let Some(screen_pt) = hover_screen_pt {
-                    if self.last_hover_px != Some((screen_pt.x, screen_pt.y)) {
+                    let scroll_locked = self.hover_scroll_locked_at.is_some_and(|(lx, ly)| {
+                        (screen_pt.x - lx).abs() < 24 && (screen_pt.y - ly).abs() < 24
+                    });
+                    if !scroll_locked {
+                        self.hover_scroll_locked_at = None;
+                    }
+                    let moved_enough = self.last_hover_px.is_none_or(|(lx, ly)| {
+                        (screen_pt.x - lx).abs() >= 4 || (screen_pt.y - ly).abs() >= 4
+                    });
+                    if !scroll_locked && moved_enough {
                         self.last_hover_px = Some((screen_pt.x, screen_pt.y));
                         self.visual_parent_rect = None;
                         if let Some(hit) = self.detector.detect_at(screen_pt) {
-                            let origin = Point::new(self.desktop_rect.x, self.desktop_rect.y);
-                            if hit.rect.width >= 300 && hit.rect.height >= 200 {
-                                if let Some(vis) = detect_visual_box_at(
-                                    &self.screenshot,
-                                    origin,
-                                    screen_pt,
-                                    hit.rect,
-                                ) {
-                                    self.visual_parent_rect = Some(hit.rect);
-                                    self.hovered_region = self.screen_rect_to_image_local(vis);
-                                    self.hovered_label =
-                                        format!("{} · 视觉框", format_hover_label(&hit));
-                                } else {
-                                    self.hovered_region = self.screen_rect_to_image_local(hit.rect);
-                                    self.hovered_label = format_hover_label(&hit);
-                                }
-                            } else {
-                                self.hovered_region = self.screen_rect_to_image_local(hit.rect);
-                                self.hovered_label = format_hover_label(&hit);
-                            }
+                            self.apply_hovered_region(&hit, screen_pt);
                         } else {
                             self.hovered_region = None;
                             self.hovered_label.clear();
@@ -3984,27 +3994,8 @@ impl eframe::App for SnipOverlayApp {
                     }
 
                     if let Some(refined) = self.detector.poll_refinement(screen_pt) {
-                        let origin = Point::new(self.desktop_rect.x, self.desktop_rect.y);
-                        if refined.rect.width >= 300 && refined.rect.height >= 200 {
-                            if let Some(vis) = detect_visual_box_at(
-                                &self.screenshot,
-                                origin,
-                                screen_pt,
-                                refined.rect,
-                            ) {
-                                self.visual_parent_rect = Some(refined.rect);
-                                self.hovered_region = self.screen_rect_to_image_local(vis);
-                                self.hovered_label =
-                                    format!("{} · 视觉框", format_hover_label(&refined));
-                            } else {
-                                self.visual_parent_rect = None;
-                                self.hovered_region = self.screen_rect_to_image_local(refined.rect);
-                                self.hovered_label = format_hover_label(&refined);
-                            }
-                        } else {
-                            self.visual_parent_rect = None;
-                            self.hovered_region = self.screen_rect_to_image_local(refined.rect);
-                            self.hovered_label = format_hover_label(&refined);
+                        if !scroll_locked {
+                            self.apply_hovered_region(&refined, screen_pt);
                         }
                     } else if self.detector.has_pending_refinement() {
                         ctx.request_repaint_after(Duration::from_millis(16));
@@ -4028,6 +4019,8 @@ impl eframe::App for SnipOverlayApp {
                         };
                         if let Some(r) = stepped {
                             self.hovered_region = self.screen_rect_to_image_local(r);
+                            self.hover_scroll_locked_at = Some((screen_pt.x, screen_pt.y));
+                            self.last_hover_px = Some((screen_pt.x, screen_pt.y));
                         }
                     }
                 }
@@ -4470,13 +4463,24 @@ impl eframe::App for SnipOverlayApp {
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
 fn format_hover_label(hit: &region_detect::DetectedRegion) -> String {
+    let title = truncate_chars(hit.title.trim(), 26);
     if hit.process_name.is_empty() {
-        hit.title.clone()
-    } else if hit.title.is_empty() {
+        title
+    } else if title.is_empty() {
         hit.process_name.clone()
     } else {
-        format!("{} - {}", hit.process_name, hit.title)
+        format!("{} - {}", hit.process_name, title)
     }
 }
 

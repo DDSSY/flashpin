@@ -296,9 +296,10 @@ impl Win32RegionDetector {
             }
 
             self.current_stack = stack;
+            self.stack_index = choose_default_stack_index(&self.current_stack, window_rect);
             self.maybe_submit_uia(hwnd_raw, window_rect, point, false);
 
-            let top_rect = *self.current_stack.first()?;
+            let top_rect = *self.current_stack.get(self.stack_index)?;
             return Some(DetectedRegion {
                 rect: top_rect,
                 title,
@@ -441,8 +442,8 @@ impl RegionDetector for Win32RegionDetector {
         }
 
         self.current_stack = combined;
-        self.stack_index = 0;
-        let top_rect = *self.current_stack.first()?;
+        self.stack_index = choose_default_stack_index(&self.current_stack, window_rect);
+        let top_rect = *self.current_stack.get(self.stack_index)?;
         Some(DetectedRegion {
             rect: top_rect,
             title,
@@ -473,6 +474,27 @@ impl RegionDetector for Win32RegionDetector {
         }
         self.current_stack.get(self.stack_index).copied()
     }
+}
+
+/// Picks a calm, structural container as the default hover target instead of jumping into tiny
+/// leaf controls: selects the smallest panel/dialog (`>= 240x180`, meaningful share of window area),
+/// or falls back to the window itself. Scroll wheel down still drills into finer controls.
+fn choose_default_stack_index(stack: &[Rect], window_rect: Rect) -> usize {
+    if stack.is_empty() {
+        return 0;
+    }
+    let win_idx = stack.iter().position(|&r| r == window_rect).unwrap_or(0);
+    let window_area = (window_rect.width.max(1) as i64) * (window_rect.height.max(1) as i64);
+    let min_area = (window_area / 20).max(45_000);
+    let max_area = window_area * 92 / 100;
+
+    for (idx, r) in stack[..win_idx].iter().enumerate() {
+        let area = (r.width as i64) * (r.height as i64);
+        if r.width >= 240 && r.height >= 180 && area >= min_area && area < max_area {
+            return idx;
+        }
+    }
+    win_idx
 }
 
 struct EnumState<'a> {
@@ -880,10 +902,10 @@ mod tests {
         );
 
         let hit = det.detect_at(Point::new(150, 150)).unwrap();
-        assert_eq!(hit.rect, child_btn);
+        // Defaults calmly to the structured child_panel, ignoring tiny child_btn.
+        assert_eq!(hit.rect, child_panel);
         assert_eq!(hit.title, "TopWindow");
 
-        assert_eq!(det.step_parent(), Some(child_panel));
         assert_eq!(det.step_parent(), Some(top_win.rect));
         assert_eq!(det.step_parent(), Some(monitor));
         // Clamped at top of hierarchy.
@@ -891,6 +913,7 @@ mod tests {
 
         assert_eq!(det.step_child(Point::new(150, 150)), Some(top_win.rect));
         assert_eq!(det.step_child(Point::new(150, 150)), Some(child_panel));
+        // Scroll down can still drill into child_btn manually.
         assert_eq!(det.step_child(Point::new(150, 150)), Some(child_btn));
     }
 
@@ -1062,8 +1085,41 @@ mod tests {
             .unwrap();
 
         let hit = det.detect_at(pt).unwrap();
-        assert_eq!(hit.rect, uia_item);
-        assert_eq!(det.step_parent(), Some(uia_pane));
+        assert_eq!(hit.rect, uia_pane);
         assert_eq!(det.step_parent(), Some(explorer_win.rect));
+        assert_eq!(det.step_child(pt), Some(uia_pane));
+        assert_eq!(det.step_child(pt), Some(uia_item));
+    }
+
+    #[test]
+    fn default_hover_ignores_tiny_dom_fragments_and_picks_modal_dialog() {
+        let monitor = Rect::new(0, 0, 2487, 1440);
+        let browser_win = DetectedRegion {
+            rect: Rect::new(120, 60, 2210, 1290),
+            title: "Microsoft Edge".into(),
+            process_name: "msedge.exe".into(),
+        };
+        let tiny_input = Rect::new(820, 620, 190, 184);
+        let tiny_group = Rect::new(825, 625, 163, 146);
+        let modal_dialog = Rect::new(780, 220, 850, 860);
+
+        let mut det =
+            Win32RegionDetector::from_synthetic(vec![monitor], vec![(browser_win.clone(), vec![])]);
+
+        let pt = Point::new(860, 680);
+        det.uia_tx
+            .send(UiaQueryResult {
+                seq: 1,
+                hwnd_raw: 0,
+                point: pt,
+                rects: vec![tiny_group, tiny_input, modal_dialog],
+            })
+            .unwrap();
+
+        let hit = det.detect_at(pt).unwrap();
+        assert_eq!(hit.rect, modal_dialog);
+        assert_eq!(det.step_parent(), Some(browser_win.rect));
+        assert_eq!(det.step_child(pt), Some(modal_dialog));
+        assert_eq!(det.step_child(pt), Some(tiny_input));
     }
 }

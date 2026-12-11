@@ -183,11 +183,11 @@ unsafe fn query_uia_at_point_in_hwnd(
     pt: Point,
     budget_ms: u64,
 ) -> Vec<Rect> {
-    const MAX_DEPTH: usize = 16;
-    const MAX_WRAPPER_HOPS: usize = 6;
-    const MAX_CACHE_CALLS: usize = 24;
+    const MAX_DEPTH: usize = 24;
+    const MAX_WRAPPER_HOPS: usize = 12;
+    const MAX_CACHE_CALLS: usize = 40;
     const MAX_BRANCHES_PER_LEVEL: usize = 3;
-    const MIN_ELEMENT_SIZE: i32 = 16;
+    const MIN_ELEMENT_SIZE: i32 = 32;
 
     if !is_hwnd_responsive(hwnd, 30) {
         return Vec::new();
@@ -215,7 +215,7 @@ unsafe fn query_uia_at_point_in_hwnd(
             continue;
         }
 
-        let mut matches: Vec<(IUIAutomationElement, Rect, i64, usize)> = Vec::new();
+        let mut matches: Vec<(IUIAutomationElement, Rect, bool, i64, usize)> = Vec::new();
         for i in 0..len {
             if t0.elapsed().as_millis() as u64 >= budget_ms {
                 break;
@@ -228,6 +228,11 @@ unsafe fn query_uia_at_point_in_hwnd(
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
             if offscreen {
+                continue;
+            }
+            let ctrl_type = child.CachedControlType().map(|c| c.0).unwrap_or(0);
+            // Skip leaf text/scrollbar/thumb/separator chrome so modal/panel containers aren't crowded out.
+            if matches!(ctrl_type, 50014 | 50020 | 50027 | 50038) {
                 continue;
             }
             let Ok(rc) = child.CachedBoundingRectangle() else {
@@ -256,19 +261,21 @@ unsafe fn query_uia_at_point_in_hwnd(
             if inter != window_rect && !found_rects.contains(&inter) {
                 found_rects.push(inter);
             }
+            // Prefer semantic container roles (Custom, Group, Document, Window, Pane) when picking branches.
+            let is_container = matches!(ctrl_type, 50025 | 50026 | 50030 | 50032 | 50033);
             let area = (inter.width as i64) * (inter.height as i64);
-            matches.push((child, inter, area, next_hops));
+            matches.push((child, inter, is_container, area, next_hops));
         }
 
         if matches.is_empty() {
             continue;
         }
-        matches.sort_by_key(|(_, _, area, _)| *area);
+        matches.sort_by_key(|(_, _, is_container, area, _)| (!*is_container, *area));
 
-        // Push in reverse priority onto LIFO stack so the smallest-area match is explored first,
-        // while keeping up to MAX_BRANCHES_PER_LEVEL alternatives (e.g. a sibling wrapper container).
+        // Push in reverse priority onto LIFO stack so the highest-priority container is explored first,
+        // while keeping up to MAX_BRANCHES_PER_LEVEL alternatives.
         let take_n = matches.len().min(MAX_BRANCHES_PER_LEVEL);
-        for (child, inter, _, next_hops) in matches.into_iter().take(take_n).rev() {
+        for (child, inter, _, _, next_hops) in matches.into_iter().take(take_n).rev() {
             if cache_calls >= MAX_CACHE_CALLS || t0.elapsed().as_millis() as u64 >= budget_ms {
                 break;
             }
