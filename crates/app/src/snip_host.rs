@@ -242,6 +242,7 @@ fn start_listener_with_lock(
                             auto_ocr,
                             ocr_engine: Some(ocr_engine),
                             last_rect,
+                            default_watermark: cfg.default_watermark(),
                             on_translate_text: Some(crate::make_translate_cb()),
                             on_translate_stream: Some(crate::make_translate_stream_cb()),
                         })
@@ -289,6 +290,7 @@ fn start_listener_with_lock(
                             .and_then(|b| String::from_utf8(b).ok());
 
                         let cb = make_pin_host_callbacks(models_dir.clone(), lang.clone(), false);
+                        let cfg = crate::config::AppConfig::load();
                         Ok(PinWindowOptions {
                             image,
                             initial_screen_pos,
@@ -304,6 +306,7 @@ fn start_listener_with_lock(
                             ready_event_name: None,
                             initial_note_text,
                             initial_group,
+                            default_watermark: cfg.default_watermark(),
                             on_render_note_image: cb.on_render_note_image,
                         })
                     })();

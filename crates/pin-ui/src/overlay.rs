@@ -6,9 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use annotator::{
-    apply_rounded_corners, beautify_image, render_annotations, render_pixel_effects_only,
-    smooth_polyline, AnnotationHandle, AnnotationItem, AnnotationShape, AnnotationStack,
-    AnnotationTool, BeautifyOptions, BeautifyPreset, RgbaColor, WindowFrameStyle,
+    apply_rounded_corners, apply_watermark, beautify_image, expand_watermark_tokens_now,
+    render_annotations, render_pixel_effects_only, smooth_polyline, AnnotationHandle,
+    AnnotationItem, AnnotationShape, AnnotationStack, AnnotationTool, BeautifyOptions,
+    BeautifyPreset, RgbaColor, WatermarkMode, WatermarkOptions, WindowFrameStyle,
 };
 use anyhow::anyhow;
 use capture::{CapturedImage, Point, Rect};
@@ -65,6 +66,58 @@ enum TranslateStreamMsg {
     Err(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolSlotGroup {
+    Shape,
+    Draw,
+    Focus,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EffectsPopoverTab {
+    #[default]
+    Beautify,
+    Watermark,
+}
+
+fn tool_slot_group(tool: AnnotationTool) -> Option<ToolSlotGroup> {
+    match tool {
+        AnnotationTool::Rectangle | AnnotationTool::Ellipse | AnnotationTool::Select => {
+            Some(ToolSlotGroup::Shape)
+        }
+        AnnotationTool::Freehand | AnnotationTool::Highlighter => Some(ToolSlotGroup::Draw),
+        AnnotationTool::Mosaic
+        | AnnotationTool::Blur
+        | AnnotationTool::Spotlight
+        | AnnotationTool::Loupe => Some(ToolSlotGroup::Focus),
+        AnnotationTool::Text | AnnotationTool::StepNumber => Some(ToolSlotGroup::Text),
+        AnnotationTool::Arrow | AnnotationTool::Eraser => None,
+    }
+}
+
+fn estimated_snip_toolbar_width(has_history: bool) -> f32 {
+    if has_history {
+        596.0
+    } else {
+        526.0
+    }
+}
+
+fn paint_group_caret(painter: &egui::Painter, rect: EguiRect, active: bool) {
+    let rb = rect.right_bottom() - Vec2::splat(3.5);
+    let col = if active {
+        theme::ACCENT
+    } else {
+        theme::TEXT_MUTED
+    };
+    painter.add(egui::Shape::convex_polygon(
+        vec![rb, rb - Vec2::new(4.0, 0.0), rb - Vec2::new(0.0, 4.0)],
+        col,
+        Stroke::NONE,
+    ));
+}
+
 /// Trigger payload delivered to a pre-warmed dormant snip overlay host.
 pub struct SnipTrigger {
     pub screenshot: CapturedImage,
@@ -73,6 +126,7 @@ pub struct SnipTrigger {
     pub auto_ocr: bool,
     pub ocr_engine: Option<Arc<dyn OcrEngine>>,
     pub last_rect: Option<Rect>,
+    pub default_watermark: WatermarkOptions,
     pub on_translate_text: Option<TranslateTextFn>,
     pub on_translate_stream: Option<TranslateStreamFn>,
 }
@@ -110,6 +164,7 @@ pub struct SnipOverlayOptions {
     pub ocr_engine: Option<Arc<dyn OcrEngine>>,
     pub auto_ocr: bool,
     pub last_rect: Option<Rect>,
+    pub default_watermark: WatermarkOptions,
     pub on_translate_text: Option<TranslateTextFn>,
     pub on_translate_stream: Option<TranslateStreamFn>,
 }
@@ -161,6 +216,7 @@ struct DraftAnnotation {
     tool: AnnotationTool,
     color: RgbaColor,
     stroke_px: f32,
+    loupe_zoom: f32,
     filled: bool,
     dashed: bool,
     shadow: bool,
@@ -211,6 +267,29 @@ impl DraftAnnotation {
                 AnnotationShape::Spotlight {
                     rect,
                     dim_alpha: 140,
+                }
+            }
+            AnnotationTool::Loupe => {
+                let dx = end_local.0 - self.start_local.0;
+                let dy = end_local.1 - self.start_local.1;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let target = if dist < 20.0 {
+                    self.start_local
+                } else {
+                    end_local
+                };
+                let radius = if self.stroke_px <= 3.0 {
+                    56.0
+                } else if self.stroke_px <= 5.5 {
+                    74.0
+                } else {
+                    96.0
+                };
+                AnnotationShape::Loupe {
+                    source: self.start_local,
+                    target,
+                    radius,
+                    zoom: self.loupe_zoom,
                 }
             }
             AnnotationTool::Arrow => {
@@ -286,8 +365,13 @@ struct SnipOverlayApp {
 
     annotations: AnnotationStack,
     active_tool: Option<AnnotationTool>,
+    last_shape_tool: AnnotationTool,
+    last_draw_tool: AnnotationTool,
+    last_focus_tool: AnnotationTool,
+    last_text_tool: AnnotationTool,
     active_color: RgbaColor,
     stroke_px: f32,
+    loupe_zoom: f32,
     filled_shapes: bool,
     dashed_shapes: bool,
     shadow_shapes: bool,
@@ -338,7 +422,10 @@ struct SnipOverlayApp {
     group_hidden: [bool; 5],
     rounded_crop: bool,
     beautify: BeautifyOptions,
-    show_beautify_popover: bool,
+    watermark: WatermarkOptions,
+    default_watermark: WatermarkOptions,
+    show_effects_popover: bool,
+    effects_tab: EffectsPopoverTab,
     host_on_complete: Option<Arc<dyn Fn(SnipAction) + Send + Sync>>,
 
     outcome: Arc<Mutex<SnipAction>>,
@@ -380,6 +467,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
     let on_translate_text = options.on_translate_text;
     let on_translate_stream = options.on_translate_stream;
     let last_rect = options.last_rect;
+    let default_watermark = options.default_watermark;
     let mut detector = options.detector;
     detector.snapshot_desktop();
 
@@ -393,6 +481,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
         on_translate_stream,
         auto_ocr,
         last_rect,
+        default_watermark,
     ));
 
     eframe::run_native(
@@ -415,6 +504,7 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
                 on_translate_stream,
                 auto_ocr,
                 last_rect,
+                default_watermark,
             ) = app_holder
                 .take()
                 .expect("eframe app creator is only invoked once");
@@ -457,8 +547,13 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
                 prev_shift_down: false,
                 annotations: AnnotationStack::new(),
                 active_tool: None,
+                last_shape_tool: AnnotationTool::Rectangle,
+                last_draw_tool: AnnotationTool::Freehand,
+                last_focus_tool: AnnotationTool::Mosaic,
+                last_text_tool: AnnotationTool::Text,
                 active_color: RgbaColor::PALETTE[0],
                 stroke_px: 3.0,
+                loupe_zoom: 2.5,
                 filled_shapes: false,
                 dashed_shapes: false,
                 shadow_shapes: false,
@@ -507,7 +602,10 @@ pub fn run_snip_overlay(options: SnipOverlayOptions) -> anyhow::Result<SnipActio
                 group_hidden: [false; 5],
                 rounded_crop: false,
                 beautify: BeautifyOptions::default(),
-                show_beautify_popover: false,
+                watermark: default_watermark.clone(),
+                default_watermark,
+                show_effects_popover: false,
+                effects_tab: EffectsPopoverTab::Beautify,
                 host_on_complete: None,
                 outcome: outcome_clone,
             };
@@ -606,8 +704,13 @@ pub fn run_prewarmed_snip_host(
                 prev_shift_down: false,
                 annotations: AnnotationStack::new(),
                 active_tool: None,
+                last_shape_tool: AnnotationTool::Rectangle,
+                last_draw_tool: AnnotationTool::Freehand,
+                last_focus_tool: AnnotationTool::Mosaic,
+                last_text_tool: AnnotationTool::Text,
                 active_color: RgbaColor::PALETTE[0],
                 stroke_px: 3.0,
+                loupe_zoom: 2.5,
                 filled_shapes: false,
                 dashed_shapes: false,
                 shadow_shapes: false,
@@ -656,7 +759,10 @@ pub fn run_prewarmed_snip_host(
                 group_hidden: [false; 5],
                 rounded_crop: false,
                 beautify: BeautifyOptions::default(),
-                show_beautify_popover: false,
+                watermark: WatermarkOptions::default(),
+                default_watermark: WatermarkOptions::default(),
+                show_effects_popover: false,
+                effects_tab: EffectsPopoverTab::Beautify,
                 host_on_complete: Some(on_complete),
                 outcome: Arc::new(Mutex::new(SnipAction::Cancelled)),
             }))
@@ -737,6 +843,9 @@ impl SnipOverlayApp {
             rendered = beautify_image(&rendered, &self.beautify);
         } else if self.rounded_crop {
             rendered = apply_rounded_corners(&rendered, 12);
+        }
+        if self.watermark.enabled {
+            rendered = apply_watermark(&rendered, &self.watermark);
         }
         Ok(rendered)
     }
@@ -925,6 +1034,7 @@ impl SnipOverlayApp {
                             ready_event_name: None,
                             initial_note_text: snap.note_text,
                             initial_group: snap.group,
+                            default_watermark: self.default_watermark.clone(),
                             on_render_note_image: cb.on_render_note_image,
                         };
                         let _ = self.spawn_hosted_pin(ctx, opts);
@@ -940,6 +1050,8 @@ impl SnipOverlayApp {
                     self.on_translate_text = trig.on_translate_text;
                     self.on_translate_stream = trig.on_translate_stream;
                     self.last_rect = trig.last_rect;
+                    self.default_watermark = trig.default_watermark.clone();
+                    self.watermark = trig.default_watermark;
                     self.detector.snapshot_desktop();
                     self.texture = None;
                     self.clear_selection_extras();
@@ -1035,6 +1147,7 @@ impl SnipOverlayApp {
                         ready_event_name: None,
                         initial_note_text: None,
                         initial_group: 1,
+                        default_watermark: self.default_watermark.clone(),
                         on_render_note_image: cb.on_render_note_image,
                     };
                     let painted = self.spawn_hosted_pin(ctx, opts);
@@ -1085,7 +1198,7 @@ impl SnipOverlayApp {
         self.show_ocr_drawer = false;
         self.auto_translate_after_ocr = false;
         self.pending_auto_redact = false;
-        self.show_beautify_popover = false;
+        self.show_effects_popover = false;
         self.ocr_card_epoch = self.ocr_card_epoch.wrapping_add(1);
         self.translate_state = TranslateState::Idle;
         self.translate_rx = None;
@@ -2584,6 +2697,27 @@ impl SnipOverlayApp {
         }
     }
 
+    fn select_annotation_tool(&mut self, tool: Option<AnnotationTool>) {
+        self.active_tool = tool;
+        if let Some(t) = tool {
+            self.show_effects_popover = false;
+            match tool_slot_group(t) {
+                Some(ToolSlotGroup::Shape) => self.last_shape_tool = t,
+                Some(ToolSlotGroup::Draw) => self.last_draw_tool = t,
+                Some(ToolSlotGroup::Focus) => self.last_focus_tool = t,
+                Some(ToolSlotGroup::Text) => self.last_text_tool = t,
+                None => {}
+            }
+        }
+        self.draft_annotation = None;
+        self.pending_text = None;
+        if self.active_tool != Some(AnnotationTool::Select) {
+            self.selected_annotation = None;
+            self.dragging_annotation = None;
+            self.dragging_handle = None;
+        }
+    }
+
     fn draw_annotations(
         &mut self,
         ctx: &egui::Context,
@@ -2611,7 +2745,9 @@ impl SnipOverlayApp {
         let draft_has_pixel_fx = draft_item.as_ref().is_some_and(|it| {
             matches!(
                 it.shape,
-                AnnotationShape::Mosaic { .. } | AnnotationShape::Blur { .. }
+                AnnotationShape::Mosaic { .. }
+                    | AnnotationShape::Blur { .. }
+                    | AnnotationShape::Loupe { .. }
             )
         });
 
@@ -2671,6 +2807,69 @@ impl SnipOverlayApp {
         if let Some(item) = &draft_item {
             paint_annotation_item(&clipped, sel, item, ppp, false, true);
         }
+        if self.watermark.enabled {
+            let wm_preview = expand_watermark_tokens_now(self.watermark.text.trim());
+            if !wm_preview.is_empty() {
+                let alpha =
+                    ((self.watermark.opacity as f32 / 100.0) * 255.0).clamp(28.0, 210.0) as u8;
+                let wm_col = Color32::from_rgba_unmultiplied(
+                    self.watermark.color.r,
+                    self.watermark.color.g,
+                    self.watermark.color.b,
+                    alpha,
+                );
+                let font =
+                    FontId::proportional((self.watermark.font_size as f32 / ppp).clamp(11.0, 28.0));
+                match self.watermark.mode {
+                    WatermarkMode::DiagonalTile => {
+                        for r in 0..2 {
+                            for c in 0..2 {
+                                let fx = (c as f32 + 0.5) / 2.0;
+                                let fy = (r as f32 + 0.5) / 2.0;
+                                let pt = Pos2::new(
+                                    sel_logical.left() + sel_logical.width() * fx,
+                                    sel_logical.top() + sel_logical.height() * fy,
+                                );
+                                clipped.text(
+                                    pt,
+                                    Align2::CENTER_CENTER,
+                                    &wm_preview,
+                                    font.clone(),
+                                    wm_col,
+                                );
+                            }
+                        }
+                    }
+                    WatermarkMode::BottomRight => {
+                        clipped.text(
+                            sel_logical.right_bottom() - Vec2::new(14.0, 12.0),
+                            Align2::RIGHT_BOTTOM,
+                            &wm_preview,
+                            font,
+                            wm_col,
+                        );
+                    }
+                    WatermarkMode::BottomLeft => {
+                        clipped.text(
+                            Pos2::new(sel_logical.left() + 14.0, sel_logical.bottom() - 12.0),
+                            Align2::LEFT_BOTTOM,
+                            &wm_preview,
+                            font,
+                            wm_col,
+                        );
+                    }
+                    WatermarkMode::Center => {
+                        clipped.text(
+                            sel_logical.center(),
+                            Align2::CENTER_CENTER,
+                            &wm_preview,
+                            font,
+                            wm_col,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context, ppp: f32) {
@@ -2685,14 +2884,16 @@ impl SnipOverlayApp {
             sel_logical.height().round() as i32,
         );
         let viewport = ctx.content_rect();
-        let (tx, ty) = toolbar_position(sel_i32, viewport.width(), viewport.height(), 760.0, 42.0);
+        let has_history = self.annotations.can_undo() || self.annotations.can_redo();
+        let est_w = estimated_snip_toolbar_width(has_history);
+        let (tx, ty) = toolbar_position(sel_i32, viewport.width(), viewport.height(), est_w, 42.0);
 
         let mut finish_action: Option<SnipAction> = None;
         let mut start_ocr = false;
         let mut start_translate = false;
         let mut start_auto_redact = false;
 
-        // Primary PixPin-style ultra-compact single-row icon capsule.
+        // Compact single-row grouped capsule (~526px idle / ~596px with Undo/Redo).
         egui::Area::new(egui::Id::unique("snip_toolbar"))
             .fixed_pos(Pos2::new(tx, ty))
             .order(egui::Order::Foreground)
@@ -2700,78 +2901,131 @@ impl SnipOverlayApp {
                 theme::floating_bar_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let tools = [
-                            AnnotationTool::Select,
-                            AnnotationTool::Rectangle,
-                            AnnotationTool::Ellipse,
-                            AnnotationTool::Arrow,
-                            AnnotationTool::Freehand,
-                            AnnotationTool::Highlighter,
-                            AnnotationTool::Mosaic,
-                            AnnotationTool::Blur,
-                            AnnotationTool::Spotlight,
-                            AnnotationTool::Text,
-                            AnnotationTool::StepNumber,
-                            AnnotationTool::Eraser,
+
+                        enum MainSlot {
+                            Group {
+                                group: ToolSlotGroup,
+                                default_tool: AnnotationTool,
+                                tip: &'static str,
+                            },
+                            Single {
+                                tool: AnnotationTool,
+                                tip: &'static str,
+                            },
+                        }
+
+                        let slots = [
+                            MainSlot::Group {
+                                group: ToolSlotGroup::Shape,
+                                default_tool: self.last_shape_tool,
+                                tip: "形状与选择 (矩形 / 椭圆 / 选择移动)",
+                            },
+                            MainSlot::Single {
+                                tool: AnnotationTool::Arrow,
+                                tip: "箭头标注",
+                            },
+                            MainSlot::Group {
+                                group: ToolSlotGroup::Draw,
+                                default_tool: self.last_draw_tool,
+                                tip: "画笔与荧光笔",
+                            },
+                            MainSlot::Group {
+                                group: ToolSlotGroup::Focus,
+                                default_tool: self.last_focus_tool,
+                                tip: "遮盖与聚焦 (马赛克 / 模糊 / 聚光灯 / 放大镜 / 隐私打码)",
+                            },
+                            MainSlot::Group {
+                                group: ToolSlotGroup::Text,
+                                default_tool: self.last_text_tool,
+                                tip: "文字与步骤序号",
+                            },
+                            MainSlot::Single {
+                                tool: AnnotationTool::Eraser,
+                                tip: "橡皮擦 (点击或拖动擦除标注)",
+                            },
                         ];
-                        for tool in tools {
-                            let is_active = self.active_tool == Some(tool);
-                            let tone = if tool == AnnotationTool::Eraser && is_active {
-                                IconButtonTone::Danger
-                            } else {
-                                IconButtonTone::Default
-                            };
-                            let tip = if tool == AnnotationTool::Eraser {
-                                "橡皮擦 (点击或拖动擦除标注)"
-                            } else {
-                                tool.label()
-                            };
-                            if tool_icon_button_toned(
-                                ui,
-                                tool_to_icon(tool),
-                                is_active,
-                                true,
-                                tone,
-                                30.0,
-                                tip,
-                            )
-                            .clicked()
-                            {
-                                self.active_tool = if is_active { None } else { Some(tool) };
-                                self.draft_annotation = None;
-                                self.pending_text = None;
-                                if self.active_tool != Some(AnnotationTool::Select) {
-                                    self.selected_annotation = None;
-                                    self.dragging_annotation = None;
-                                    self.dragging_handle = None;
+
+                        for slot in slots {
+                            match slot {
+                                MainSlot::Group {
+                                    group,
+                                    default_tool,
+                                    tip,
+                                } => {
+                                    let is_active =
+                                        self.active_tool.and_then(tool_slot_group) == Some(group);
+                                    let resp = tool_icon_button_toned(
+                                        ui,
+                                        tool_to_icon(default_tool),
+                                        is_active,
+                                        true,
+                                        IconButtonTone::Default,
+                                        30.0,
+                                        tip,
+                                    );
+                                    paint_group_caret(ui.painter(), resp.rect, is_active);
+                                    if resp.clicked() {
+                                        if is_active {
+                                            self.select_annotation_tool(None);
+                                        } else {
+                                            self.select_annotation_tool(Some(default_tool));
+                                        }
+                                    }
+                                }
+                                MainSlot::Single { tool, tip } => {
+                                    let is_active = self.active_tool == Some(tool);
+                                    let tone = if tool == AnnotationTool::Eraser && is_active {
+                                        IconButtonTone::Danger
+                                    } else {
+                                        IconButtonTone::Default
+                                    };
+                                    if tool_icon_button_toned(
+                                        ui,
+                                        tool_to_icon(tool),
+                                        is_active,
+                                        true,
+                                        tone,
+                                        30.0,
+                                        tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.select_annotation_tool(if is_active {
+                                            None
+                                        } else {
+                                            Some(tool)
+                                        });
+                                    }
                                 }
                             }
                         }
 
-                        theme::vertical_divider(ui, 20.0);
-                        if tool_icon_button(
-                            ui,
-                            IconKind::Undo,
-                            false,
-                            self.annotations.can_undo(),
-                            "撤销 (Ctrl+Z)",
-                        )
-                        .clicked()
-                        {
-                            self.annotations.undo();
-                            self.selected_annotation = None;
-                        }
-                        if tool_icon_button(
-                            ui,
-                            IconKind::Redo,
-                            false,
-                            self.annotations.can_redo(),
-                            "重做 (Ctrl+Y)",
-                        )
-                        .clicked()
-                        {
-                            self.annotations.redo();
-                            self.selected_annotation = None;
+                        if has_history {
+                            theme::vertical_divider(ui, 20.0);
+                            if tool_icon_button(
+                                ui,
+                                IconKind::Undo,
+                                false,
+                                self.annotations.can_undo(),
+                                "撤销 (Ctrl+Z)",
+                            )
+                            .clicked()
+                            {
+                                self.annotations.undo();
+                                self.selected_annotation = None;
+                            }
+                            if tool_icon_button(
+                                ui,
+                                IconKind::Redo,
+                                false,
+                                self.annotations.can_redo(),
+                                "重做 (Ctrl+Y)",
+                            )
+                            .clicked()
+                            {
+                                self.annotations.redo();
+                                self.selected_annotation = None;
+                            }
                         }
 
                         theme::vertical_divider(ui, 20.0);
@@ -2812,31 +3066,22 @@ impl SnipOverlayApp {
                         }
 
                         theme::vertical_divider(ui, 20.0);
-                        if tool_icon_button(
-                            ui,
-                            IconKind::Shield,
-                            self.pending_auto_redact,
-                            self.ocr_engine.is_some(),
-                            "隐私一键打码 (自动遮盖密钥/手机号/邮箱/身份证)",
-                        )
-                        .clicked()
-                        {
-                            start_auto_redact = true;
-                        }
-                        if tool_icon_button(
+                        let fx_active = self.beautify.enabled
+                            || self.rounded_crop
+                            || self.watermark.enabled
+                            || self.show_effects_popover;
+                        let fx_resp = tool_icon_button(
                             ui,
                             IconKind::Beautify,
-                            self.beautify.enabled
-                                || self.rounded_crop
-                                || self.show_beautify_popover,
+                            fx_active,
                             true,
-                            "美化套壳 (渐变背景 / 窗口框 / 圆角)",
-                        )
-                        .clicked()
-                        {
-                            self.show_beautify_popover = !self.show_beautify_popover;
-                            if self.show_beautify_popover {
-                                self.active_tool = None;
+                            "外观效果 (美化套壳 / 圆角 / 自定义水印 / 隐私打码)",
+                        );
+                        paint_group_caret(ui.painter(), fx_resp.rect, fx_active);
+                        if fx_resp.clicked() {
+                            self.show_effects_popover = !self.show_effects_popover;
+                            if self.show_effects_popover {
+                                self.select_annotation_tool(None);
                             }
                         }
                         if tool_icon_button(ui, IconKind::Pin, false, true, "贴图到桌面 (P)")
@@ -2897,130 +3142,316 @@ impl SnipOverlayApp {
                 });
             });
 
-        // Beautify studio mockup popover shown on demand.
-        if self.show_beautify_popover && self.active_tool.is_none() {
-            let sub_y = if ty + 46.0 + 132.0 <= viewport.bottom() - 8.0 {
+        // Unified Effects popover (Beautify studio + Custom watermark + quick Privacy redact).
+        if self.show_effects_popover && self.active_tool.is_none() {
+            let pop_h = if self.effects_tab == EffectsPopoverTab::Beautify {
+                168.0
+            } else {
+                174.0
+            };
+            let sub_y = if ty + 46.0 + pop_h <= viewport.bottom() - 8.0 {
                 ty + 46.0
             } else {
-                (ty - 136.0).max(8.0)
+                (ty - pop_h - 6.0).max(8.0)
             };
-            let sub_x = (tx + 340.0).clamp(8.0, (viewport.right() - 404.0).max(8.0));
-            egui::Area::new(egui::Id::unique("snip_beautify_popover"))
+            let sub_x =
+                (tx + (est_w - 390.0).max(0.0)).clamp(8.0, (viewport.right() - 404.0).max(8.0));
+            egui::Area::new(egui::Id::unique("snip_effects_popover"))
                 .fixed_pos(Pos2::new(sub_x, sub_y))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     theme::floating_sub_bar_frame().show(ui, |ui| {
                         ui.set_min_width(376.0);
                         ui.horizontal(|ui| {
-                            ui.label(theme::semibold("截图美化套壳", 12.5, theme::TEXT_PRIMARY));
-                            if theme::segmented_chip(ui, "开启套壳", self.beautify.enabled, true)
-                                .clicked()
-                            {
-                                self.beautify.enabled = !self.beautify.enabled;
-                            }
+                            let beautify_lbl = if self.beautify.enabled || self.rounded_crop {
+                                "美化套壳 · 已开"
+                            } else {
+                                "美化套壳"
+                            };
                             if theme::segmented_chip(
                                 ui,
-                                "仅 12px 圆角",
-                                !self.beautify.enabled && self.rounded_crop,
+                                beautify_lbl,
+                                self.effects_tab == EffectsPopoverTab::Beautify,
                                 true,
                             )
                             .clicked()
                             {
-                                self.beautify.enabled = false;
-                                self.rounded_crop = !self.rounded_crop;
+                                self.effects_tab = EffectsPopoverTab::Beautify;
                             }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("渐变背景")
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            for preset in BeautifyPreset::ALL {
-                                let rgb = preset.preview_rgb();
-                                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                let selected = self.beautify.preset == preset;
-                                let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                                ui.painter().circle_filled(r.center(), 7.5, col);
-                                ui.painter().circle_stroke(
-                                    r.center(),
-                                    7.5,
-                                    Stroke::new(1.0, theme::BORDER_STRONG),
-                                );
-                                if selected {
-                                    ui.painter().circle_stroke(
-                                        r.center(),
-                                        9.5,
-                                        Stroke::new(1.6, theme::ACCENT),
-                                    );
-                                }
-                                if resp.on_hover_text(preset.label()).clicked() {
-                                    self.beautify.preset = preset;
-                                    self.beautify.enabled = true;
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("窗口框")
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            for style in [
-                                WindowFrameStyle::MacOS,
-                                WindowFrameStyle::Win11,
-                                WindowFrameStyle::None,
-                            ] {
-                                if theme::segmented_chip(
-                                    ui,
-                                    style.label(),
-                                    self.beautify.frame_style == style,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    self.beautify.frame_style = style;
-                                    self.beautify.enabled = true;
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("留白")
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            for (lbl, pad) in [("紧凑 24", 24u32), ("标准 44", 44), ("宽阔 68", 68)]
+                            let wm_lbl = if self.watermark.enabled {
+                                "自定义水印 · 已开"
+                            } else {
+                                "自定义水印"
+                            };
+                            if theme::segmented_chip(
+                                ui,
+                                wm_lbl,
+                                self.effects_tab == EffectsPopoverTab::Watermark,
+                                true,
+                            )
+                            .clicked()
                             {
-                                if theme::segmented_chip(
-                                    ui,
-                                    lbl,
-                                    self.beautify.padding == pad,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    self.beautify.padding = pad;
-                                    self.beautify.enabled = true;
-                                }
+                                self.effects_tab = EffectsPopoverTab::Watermark;
                             }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::segmented_chip(
+                                        ui,
+                                        "隐私打码",
+                                        self.pending_auto_redact,
+                                        self.ocr_engine.is_some(),
+                                    )
+                                    .on_hover_text("自动识别并打码密钥/手机号/邮箱/身份证")
+                                    .clicked()
+                                    {
+                                        start_auto_redact = true;
+                                    }
+                                },
+                            );
                         });
+                        theme::hairline_divider(ui);
+
+                        match self.effects_tab {
+                            EffectsPopoverTab::Beautify => {
+                                ui.horizontal(|ui| {
+                                    if theme::segmented_chip(
+                                        ui,
+                                        "开启套壳",
+                                        self.beautify.enabled,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.beautify.enabled = !self.beautify.enabled;
+                                    }
+                                    if theme::segmented_chip(
+                                        ui,
+                                        "仅 12px 圆角",
+                                        !self.beautify.enabled && self.rounded_crop,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.beautify.enabled = false;
+                                        self.rounded_crop = !self.rounded_crop;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("渐变背景")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    for preset in BeautifyPreset::ALL {
+                                        let rgb = preset.preview_rgb();
+                                        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                        let selected = self.beautify.preset == preset;
+                                        let (r, resp) = ui
+                                            .allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                        ui.painter().circle_filled(r.center(), 7.5, col);
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            7.5,
+                                            Stroke::new(1.0, theme::BORDER_STRONG),
+                                        );
+                                        if selected {
+                                            ui.painter().circle_stroke(
+                                                r.center(),
+                                                9.5,
+                                                Stroke::new(1.6, theme::ACCENT),
+                                            );
+                                        }
+                                        if resp.on_hover_text(preset.label()).clicked() {
+                                            self.beautify.preset = preset;
+                                            self.beautify.enabled = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("窗口框")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    for style in [
+                                        WindowFrameStyle::MacOS,
+                                        WindowFrameStyle::Win11,
+                                        WindowFrameStyle::None,
+                                    ] {
+                                        if theme::segmented_chip(
+                                            ui,
+                                            style.label(),
+                                            self.beautify.frame_style == style,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.beautify.frame_style = style;
+                                            self.beautify.enabled = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("留白")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    for (lbl, pad) in
+                                        [("紧凑 24", 24u32), ("标准 44", 44), ("宽阔 68", 68)]
+                                    {
+                                        if theme::segmented_chip(
+                                            ui,
+                                            lbl,
+                                            self.beautify.padding == pad,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.beautify.padding = pad;
+                                            self.beautify.enabled = true;
+                                        }
+                                    }
+                                });
+                            }
+                            EffectsPopoverTab::Watermark => {
+                                ui.horizontal(|ui| {
+                                    if theme::segmented_chip(
+                                        ui,
+                                        "开启水印",
+                                        self.watermark.enabled,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.watermark.enabled = !self.watermark.enabled;
+                                    }
+                                    if theme::segmented_chip(ui, "+日期", false, true)
+                                        .on_hover_text("插入 {date}")
+                                        .clicked()
+                                    {
+                                        if !self.watermark.text.contains("{date}") {
+                                            self.watermark.text.push_str(" {date}");
+                                        }
+                                        self.watermark.enabled = true;
+                                    }
+                                    if theme::segmented_chip(ui, "+时间", false, true)
+                                        .on_hover_text("插入 {time}")
+                                        .clicked()
+                                    {
+                                        if !self.watermark.text.contains("{time}") {
+                                            self.watermark.text.push_str(" {time}");
+                                        }
+                                        self.watermark.enabled = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("文案")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.watermark.text)
+                                            .desired_width(296.0)
+                                            .hint_text("FlashPin · {date}"),
+                                    );
+                                    if resp.changed() {
+                                        self.watermark.enabled = true;
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("位置")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    for mode in WatermarkMode::ALL {
+                                        if theme::segmented_chip(
+                                            ui,
+                                            mode.label(),
+                                            self.watermark.mode == mode,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.watermark.mode = mode;
+                                            self.watermark.enabled = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("浓淡")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    for (op, lbl) in [(18u8, "18%"), (32u8, "32%"), (55u8, "55%")] {
+                                        if theme::segmented_chip(
+                                            ui,
+                                            lbl,
+                                            self.watermark.opacity.abs_diff(op) <= 4,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.watermark.opacity = op;
+                                            self.watermark.enabled = true;
+                                        }
+                                    }
+                                    theme::vertical_divider(ui, 16.0);
+                                    for (col, tip) in [
+                                        (RgbaColor::new(15, 23, 42, 255), "深灰水印"),
+                                        (RgbaColor::new(255, 255, 255, 255), "纯白水印"),
+                                        (RgbaColor::new(37, 99, 235, 255), "科技蓝水印"),
+                                    ] {
+                                        let selected = self.watermark.color == col;
+                                        let (r, resp) = ui
+                                            .allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                        ui.painter().circle_filled(
+                                            r.center(),
+                                            6.0,
+                                            Color32::from_rgb(col.r, col.g, col.b),
+                                        );
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            6.0,
+                                            Stroke::new(1.0, theme::BORDER_STRONG),
+                                        );
+                                        if selected {
+                                            ui.painter().circle_stroke(
+                                                r.center(),
+                                                8.2,
+                                                Stroke::new(1.5, theme::ACCENT),
+                                            );
+                                        }
+                                        if resp.on_hover_text(tip).clicked() {
+                                            self.watermark.color = col;
+                                            self.watermark.enabled = true;
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     });
                 });
         }
 
-        // Secondary on-demand property popover shown only while an annotation tool is active.
+        // Secondary contextual sub-toolbar: sub-tool switcher + applicable tool options.
         if let Some(active_tool) = self.active_tool.filter(|t| *t != AnnotationTool::Eraser) {
-            let sub_y = if ty + 46.0 + 40.0 <= viewport.bottom() - 8.0 {
+            let sub_y = if ty + 46.0 + 42.0 <= viewport.bottom() - 8.0 {
                 ty + 46.0
             } else {
-                (ty - 42.0).max(8.0)
+                (ty - 44.0).max(8.0)
             };
-            let sub_x = tx.clamp(8.0, (viewport.right() - 460.0).max(8.0));
+            let sub_x = tx.clamp(8.0, (viewport.right() - 560.0).max(8.0));
             egui::Area::new(egui::Id::unique("snip_prop_bar"))
                 .fixed_pos(Pos2::new(sub_x, sub_y))
                 .order(egui::Order::Foreground)
@@ -3028,60 +3459,139 @@ impl SnipOverlayApp {
                     theme::floating_sub_bar_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for (radius, width_val, tip) in [
-                                (2.2_f32, 2.5_f32, "细线宽"),
-                                (3.6, 4.5, "中线宽"),
-                                (5.2, 7.5, "粗线宽"),
-                            ] {
-                                let selected = (self.stroke_px - width_val).abs() < 0.2;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                                if selected {
-                                    ui.painter().circle_stroke(
-                                        rect.center(),
-                                        8.5,
-                                        Stroke::new(1.5, theme::ACCENT),
-                                    );
+                            let mut has_left_section = false;
+
+                            if let Some(group) = tool_slot_group(active_tool) {
+                                has_left_section = true;
+                                let members: &[(&str, AnnotationTool)] = match group {
+                                    ToolSlotGroup::Shape => &[
+                                        ("矩形", AnnotationTool::Rectangle),
+                                        ("椭圆", AnnotationTool::Ellipse),
+                                        ("选择", AnnotationTool::Select),
+                                    ],
+                                    ToolSlotGroup::Draw => &[
+                                        ("画笔", AnnotationTool::Freehand),
+                                        ("荧光笔", AnnotationTool::Highlighter),
+                                    ],
+                                    ToolSlotGroup::Focus => &[
+                                        ("马赛克", AnnotationTool::Mosaic),
+                                        ("模糊", AnnotationTool::Blur),
+                                        ("聚光灯", AnnotationTool::Spotlight),
+                                        ("放大镜", AnnotationTool::Loupe),
+                                    ],
+                                    ToolSlotGroup::Text => &[
+                                        ("文字", AnnotationTool::Text),
+                                        ("序号", AnnotationTool::StepNumber),
+                                    ],
+                                };
+                                for &(lbl, sub_tool) in members {
+                                    if theme::segmented_chip(ui, lbl, active_tool == sub_tool, true)
+                                        .on_hover_text(sub_tool.label())
+                                        .clicked()
+                                    {
+                                        self.select_annotation_tool(Some(sub_tool));
+                                    }
                                 }
-                                ui.painter().circle_filled(
-                                    rect.center(),
-                                    radius,
-                                    if selected {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    },
-                                );
-                                if resp.on_hover_text(tip).clicked() {
-                                    self.stroke_px = width_val;
+                                if group == ToolSlotGroup::Focus
+                                    && theme::segmented_chip(
+                                        ui,
+                                        "隐私打码",
+                                        self.pending_auto_redact,
+                                        self.ocr_engine.is_some(),
+                                    )
+                                    .on_hover_text("自动识别并遮盖密钥/手机号/邮箱/身份证")
+                                    .clicked()
+                                {
+                                    start_auto_redact = true;
                                 }
                             }
 
-                            theme::vertical_divider(ui, 18.0);
-                            for swatch in RgbaColor::PALETTE {
-                                let col = Color32::from_rgba_unmultiplied(
-                                    swatch.r, swatch.g, swatch.b, swatch.a,
-                                );
-                                let selected = self.active_color == swatch;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                ui.painter().circle_filled(rect.center(), 6.0, col);
-                                ui.painter().circle_stroke(
-                                    rect.center(),
-                                    6.0,
-                                    Stroke::new(1.0, theme::BORDER_STRONG),
-                                );
-                                if selected {
+                            let show_stroke_dots = matches!(
+                                active_tool,
+                                AnnotationTool::Rectangle
+                                    | AnnotationTool::Ellipse
+                                    | AnnotationTool::Arrow
+                                    | AnnotationTool::Freehand
+                                    | AnnotationTool::Highlighter
+                                    | AnnotationTool::Loupe
+                            );
+                            let show_color_swatches = matches!(
+                                active_tool,
+                                AnnotationTool::Rectangle
+                                    | AnnotationTool::Ellipse
+                                    | AnnotationTool::Arrow
+                                    | AnnotationTool::Freehand
+                                    | AnnotationTool::Highlighter
+                                    | AnnotationTool::Loupe
+                                    | AnnotationTool::Text
+                                    | AnnotationTool::StepNumber
+                            );
+
+                            if show_stroke_dots {
+                                if has_left_section {
+                                    theme::vertical_divider(ui, 18.0);
+                                }
+                                has_left_section = true;
+                                for (radius, width_val, tip) in [
+                                    (2.2_f32, 2.5_f32, "细线宽 / 小半径"),
+                                    (3.6, 4.5, "中线宽 / 中半径"),
+                                    (5.2, 7.5, "粗线宽 / 大半径"),
+                                ] {
+                                    let selected = (self.stroke_px - width_val).abs() < 0.2;
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            8.5,
+                                            Stroke::new(1.5, theme::ACCENT),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        radius,
+                                        if selected {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        },
+                                    );
+                                    if resp.on_hover_text(tip).clicked() {
+                                        self.stroke_px = width_val;
+                                    }
+                                }
+                            }
+
+                            if show_color_swatches {
+                                if has_left_section {
+                                    theme::vertical_divider(ui, 18.0);
+                                }
+                                has_left_section = true;
+                                for swatch in RgbaColor::PALETTE {
+                                    let col = Color32::from_rgba_unmultiplied(
+                                        swatch.r, swatch.g, swatch.b, swatch.a,
+                                    );
+                                    let selected = self.active_color == swatch;
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                    ui.painter().circle_filled(rect.center(), 6.0, col);
                                     ui.painter().circle_stroke(
                                         rect.center(),
-                                        8.2,
-                                        Stroke::new(1.6, theme::ACCENT),
+                                        6.0,
+                                        Stroke::new(1.0, theme::BORDER_STRONG),
                                     );
-                                }
-                                if resp.clicked() {
-                                    self.active_color = swatch;
-                                    if let Some(idx) = self.selected_annotation {
-                                        self.annotations.set_color(idx, swatch);
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            8.2,
+                                            Stroke::new(1.6, theme::ACCENT),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        self.active_color = swatch;
+                                        if let Some(idx) = self.selected_annotation {
+                                            self.annotations.set_color(idx, swatch);
+                                        }
                                     }
                                 }
                             }
@@ -3094,8 +3604,9 @@ impl SnipOverlayApp {
                                     | AnnotationTool::Freehand
                                     | AnnotationTool::Text
                                     | AnnotationTool::StepNumber
+                                    | AnnotationTool::Loupe
                             );
-                            if has_shape_opts {
+                            if has_shape_opts && has_left_section {
                                 theme::vertical_divider(ui, 18.0);
                             }
 
@@ -3140,6 +3651,22 @@ impl SnipOverlayApp {
                                 .clicked()
                             {
                                 self.shadow_shapes = !self.shadow_shapes;
+                            }
+                            if active_tool == AnnotationTool::Loupe {
+                                for z in [2.0_f32, 2.5, 3.0, 4.0] {
+                                    let active = (self.loupe_zoom - z).abs() < 0.1;
+                                    let lbl = if (z - 2.5).abs() < 0.05 {
+                                        "2.5x".to_string()
+                                    } else {
+                                        format!("{}x", z as u32)
+                                    };
+                                    if theme::segmented_chip(ui, &lbl, active, true)
+                                        .on_hover_text("放大镜倍率")
+                                        .clicked()
+                                    {
+                                        self.loupe_zoom = z;
+                                    }
+                                }
                             }
                             if active_tool == AnnotationTool::Text {
                                 for sz in [14.0_f32, 20.0, 28.0, 36.0] {
@@ -3715,6 +4242,7 @@ impl eframe::App for SnipOverlayApp {
                                         tool,
                                         color: self.active_color,
                                         stroke_px: self.stroke_px,
+                                        loupe_zoom: self.loupe_zoom,
                                         filled: self.filled_shapes,
                                         dashed: self.dashed_shapes,
                                         shadow: self.shadow_shapes,
@@ -3970,9 +4498,9 @@ fn cursor_for_handle(handle: ResizeHandle) -> CursorIcon {
 
 fn crisp_hinting() -> HintingTarget {
     HintingTarget::Smooth(SmoothHinting {
-        light: false,
-        symmetric_rendering: false,
-        preserve_linear_metrics: false,
+        light: true,
+        symmetric_rendering: true,
+        preserve_linear_metrics: true,
     })
 }
 
@@ -3988,78 +4516,134 @@ pub(crate) fn install_cjk_fonts(ctx: &egui::Context) {
         None
     };
 
-    // Primary unified UI font: Noto Sans SC variable font gives cohesive CJK + Latin proportions
-    // and native Medium (450) / Semibold (620) weights from a single shared 17.7 MB font blob.
-    let has_ui_regular: bool;
-    let has_ui_semibold: bool;
+    // 1. Latin / Digits primary: Segoe UI Variable with 3 crisp unhinted weights
+    //    (400 regular, 500 medium, 620 semibold) for macOS-like smooth HiDPI shapes.
+    let mut has_latin_regular = false;
+    let mut has_latin_medium = false;
+    let mut has_latin_semibold = false;
+    if let Some((segoe_blob, _)) = load_blob(&[(r"C:\Windows\Fonts\SegUIVar.ttf", 0)]) {
+        let make_segoe = |wght: f32, opsz: f32| {
+            FontData::from_blob(Arc::clone(&segoe_blob), 0)
+                .tweak(FontTweak {
+                    scale: 1.03,
+                    y_offset_factor: 0.0,
+                    hinting: Some(false),
+                    subpixel_binning: Some(true),
+                    coords: VariationCoords::new([(b"wght", wght), (b"opsz", opsz)]),
+                    ..Default::default()
+                })
+                .into()
+        };
+        fonts
+            .font_data
+            .insert("latin_regular".to_owned(), make_segoe(400.0, 14.0));
+        fonts
+            .font_data
+            .insert("latin_medium".to_owned(), make_segoe(500.0, 14.0));
+        fonts
+            .font_data
+            .insert("latin_semibold".to_owned(), make_segoe(620.0, 20.0));
+        has_latin_regular = true;
+        has_latin_medium = true;
+        has_latin_semibold = true;
+    } else {
+        if let Some((blob, idx)) = load_blob(&[(r"C:\Windows\Fonts\segoeui.ttf", 0)]) {
+            fonts.font_data.insert(
+                "latin_regular".to_owned(),
+                FontData::from_blob(blob, idx)
+                    .tweak(FontTweak {
+                        scale: 1.03,
+                        y_offset_factor: 0.0,
+                        hinting: Some(false),
+                        subpixel_binning: Some(true),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+            has_latin_regular = true;
+        }
+        if let Some((blob, idx)) = load_blob(&[
+            (r"C:\Windows\Fonts\seguisb.ttf", 0),
+            (r"C:\Windows\Fonts\segoeuib.ttf", 0),
+        ]) {
+            fonts.font_data.insert(
+                "latin_semibold".to_owned(),
+                FontData::from_blob(blob, idx)
+                    .tweak(FontTweak {
+                        scale: 1.03,
+                        y_offset_factor: 0.0,
+                        hinting: Some(false),
+                        subpixel_binning: Some(true),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+            has_latin_semibold = true;
+        }
+    }
+
+    // 2. CJK primary: Noto Sans SC variable font with PingFang-inspired weights (380 / 500 / 600)
+    //    and unhinted smooth anti-aliased outlines; fallback to YaHei UI when unavailable.
+    let mut has_cjk_regular = false;
+    let mut has_cjk_medium = false;
+    let mut has_cjk_semibold = false;
     if let Some((noto_blob, _)) = load_blob(&[(r"C:\Windows\Fonts\NotoSansSC-VF.ttf", 0)]) {
-        fonts.font_data.insert(
-            "ui_regular".to_owned(),
+        let make_noto = |wght: f32| {
             FontData::from_blob(Arc::clone(&noto_blob), 0)
                 .tweak(FontTweak {
-                    scale: 1.0,
+                    scale: 0.96,
                     y_offset_factor: -0.02,
-                    hinting: Some(true),
-                    hinting_target: crisp_hinting(),
-                    coords: VariationCoords::new([(b"wght", 450.0)]),
+                    hinting: Some(false),
+                    subpixel_binning: Some(true),
+                    coords: VariationCoords::new([(b"wght", wght)]),
                     ..Default::default()
                 })
-                .into(),
-        );
+                .into()
+        };
+        fonts
+            .font_data
+            .insert("cjk_regular".to_owned(), make_noto(380.0));
+        fonts
+            .font_data
+            .insert("cjk_medium".to_owned(), make_noto(500.0));
+        fonts
+            .font_data
+            .insert("cjk_semibold".to_owned(), make_noto(600.0));
+        has_cjk_regular = true;
+        has_cjk_medium = true;
+        has_cjk_semibold = true;
+    } else if let Some((blob, idx)) = load_blob(&[
+        (r"C:\Windows\Fonts\msyh.ttc", 1),
+        (r"C:\Windows\Fonts\simhei.ttf", 0),
+    ]) {
         fonts.font_data.insert(
-            "ui_semibold".to_owned(),
-            FontData::from_blob(noto_blob, 0)
+            "cjk_regular".to_owned(),
+            FontData::from_blob(blob, idx)
                 .tweak(FontTweak {
-                    scale: 1.0,
-                    y_offset_factor: -0.02,
-                    hinting: Some(true),
-                    hinting_target: crisp_hinting(),
-                    coords: VariationCoords::new([(b"wght", 620.0)]),
+                    scale: 0.96,
+                    y_offset_factor: 0.01,
+                    hinting: Some(false),
+                    subpixel_binning: Some(true),
                     ..Default::default()
                 })
                 .into(),
         );
-        has_ui_regular = true;
-        has_ui_semibold = true;
-    } else {
-        // Fallback on systems without Noto Sans SC: Microsoft YaHei UI (TTC face index 1)
-        // for unified CJK + Latin baseline consistency without mixed Segoe UI jumping.
-        has_ui_regular = if let Some((blob, idx)) = load_blob(&[
-            (r"C:\Windows\Fonts\msyh.ttc", 1),
-            (r"C:\Windows\Fonts\simhei.ttf", 0),
-        ]) {
+        has_cjk_regular = true;
+        if let Some((b_blob, b_idx)) = load_blob(&[(r"C:\Windows\Fonts\msyhbd.ttc", 1)]) {
             fonts.font_data.insert(
-                "ui_regular".to_owned(),
-                FontData::from_blob(blob, idx)
+                "cjk_semibold".to_owned(),
+                FontData::from_blob(b_blob, b_idx)
                     .tweak(FontTweak {
-                        hinting: Some(true),
-                        hinting_target: crisp_hinting(),
+                        scale: 0.96,
+                        y_offset_factor: 0.01,
+                        hinting: Some(false),
+                        subpixel_binning: Some(true),
                         ..Default::default()
                     })
                     .into(),
             );
-            true
-        } else {
-            false
-        };
-        has_ui_semibold = if let Some((blob, idx)) = load_blob(&[
-            (r"C:\Windows\Fonts\msyhbd.ttc", 1),
-            (r"C:\Windows\Fonts\msyh.ttc", 1),
-        ]) {
-            fonts.font_data.insert(
-                "ui_semibold".to_owned(),
-                FontData::from_blob(blob, idx)
-                    .tweak(FontTweak {
-                        hinting: Some(true),
-                        hinting_target: crisp_hinting(),
-                        ..Default::default()
-                    })
-                    .into(),
-            );
-            true
-        } else {
-            false
-        };
+            has_cjk_semibold = true;
+        }
     }
 
     let has_mono = if let Some((blob, idx)) = load_blob(&[
@@ -4070,9 +4654,9 @@ pub(crate) fn install_cjk_fonts(ctx: &egui::Context) {
             "ui_mono".to_owned(),
             FontData::from_blob(blob, idx)
                 .tweak(FontTweak {
-                    scale: 0.96,
-                    hinting: Some(true),
-                    hinting_target: crisp_hinting(),
+                    scale: 0.95,
+                    hinting: Some(false),
+                    subpixel_binning: Some(true),
                     ..Default::default()
                 })
                 .into(),
@@ -4102,28 +4686,83 @@ pub(crate) fn install_cjk_fonts(ctx: &egui::Context) {
         false
     };
 
-    if has_ui_regular {
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ui_regular".to_owned());
+    // Assemble Proportional chain: Latin/Digits -> CJK -> default fallback -> icons.
+    let prop_family = fonts.families.entry(FontFamily::Proportional).or_default();
+    let mut prop_prefix = Vec::new();
+    if has_latin_regular {
+        prop_prefix.push("latin_regular".to_owned());
+    }
+    if has_cjk_regular {
+        prop_prefix.push("cjk_regular".to_owned());
+    }
+    prop_prefix.append(prop_family);
+    *prop_family = prop_prefix;
+    if has_icons {
+        prop_family.push("win_fluent_icons".to_owned());
     }
 
+    // Assemble Monospace chain: Mono -> Latin -> CJK -> default fallback.
     let mono_family = fonts.families.entry(FontFamily::Monospace).or_default();
-    if has_ui_regular {
-        mono_family.insert(0, "ui_regular".to_owned());
-    }
+    let mut mono_prefix = Vec::new();
     if has_mono {
-        mono_family.insert(0, "ui_mono".to_owned());
+        mono_prefix.push("ui_mono".to_owned());
     }
+    if has_latin_regular {
+        mono_prefix.push("latin_regular".to_owned());
+    }
+    if has_cjk_regular {
+        mono_prefix.push("cjk_regular".to_owned());
+    }
+    mono_prefix.append(mono_family);
+    *mono_family = mono_prefix;
 
-    let mut bold_chain = Vec::new();
-    if has_ui_semibold {
-        bold_chain.push("ui_semibold".to_owned());
+    // Assemble Medium chain for crisp UI row titles & pills.
+    let mut medium_chain = Vec::new();
+    if has_latin_medium {
+        medium_chain.push("latin_medium".to_owned());
     }
-    if has_ui_regular {
-        bold_chain.push("ui_regular".to_owned());
+    if has_cjk_medium {
+        medium_chain.push("cjk_medium".to_owned());
+    }
+    if has_latin_regular {
+        medium_chain.push("latin_regular".to_owned());
+    }
+    if has_cjk_regular {
+        medium_chain.push("cjk_regular".to_owned());
+    }
+    if has_icons {
+        medium_chain.push("win_fluent_icons".to_owned());
+    }
+    if medium_chain.is_empty() {
+        medium_chain = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("medium".into()), medium_chain);
+
+    // Assemble Semibold chain for page titles & primary headers.
+    let mut bold_chain = Vec::new();
+    if has_latin_semibold {
+        bold_chain.push("latin_semibold".to_owned());
+    }
+    if has_cjk_semibold {
+        bold_chain.push("cjk_semibold".to_owned());
+    }
+    if has_latin_medium {
+        bold_chain.push("latin_medium".to_owned());
+    }
+    if has_cjk_medium {
+        bold_chain.push("cjk_medium".to_owned());
+    }
+    if has_latin_regular {
+        bold_chain.push("latin_regular".to_owned());
+    }
+    if has_cjk_regular {
+        bold_chain.push("cjk_regular".to_owned());
     }
     if has_icons {
         bold_chain.push("win_fluent_icons".to_owned());
@@ -4144,11 +4783,6 @@ pub(crate) fn install_cjk_fonts(ctx: &egui::Context) {
             FontFamily::Name("fluent_icons".into()),
             vec!["win_fluent_icons".to_owned()],
         );
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("win_fluent_icons".to_owned());
     } else {
         let fallback = fonts
             .families
@@ -4174,6 +4808,7 @@ pub(crate) fn tool_to_icon(tool: AnnotationTool) -> IconKind {
         AnnotationTool::Mosaic => IconKind::Mosaic,
         AnnotationTool::Blur => IconKind::Blur,
         AnnotationTool::Spotlight => IconKind::Spotlight,
+        AnnotationTool::Loupe => IconKind::Loupe,
         AnnotationTool::Text => IconKind::Text,
         AnnotationTool::StepNumber => IconKind::StepNumber,
         AnnotationTool::Eraser => IconKind::Eraser,
@@ -4493,6 +5128,25 @@ pub(crate) fn paint_annotation_item(
                 );
             }
         }
+        AnnotationShape::Loupe {
+            source,
+            target,
+            radius,
+            zoom,
+        } => {
+            if offset == Vec2::ZERO && (is_selected || is_draft) {
+                let r_px = (radius.clamp(32.0, 180.0) / ppp).max(12.0);
+                let sr_px = ((r_px / zoom.clamp(1.5, 5.0)).clamp(6.0, r_px * 0.7)).max(6.0);
+                let sc = to_pos(source.0, source.1);
+                let tc = to_pos(target.0, target.1);
+                let hl_col = if is_selected { theme::ACCENT } else { pass_col };
+                painter.circle_stroke(sc, sr_px, Stroke::new(1.5, hl_col));
+                if (tc - sc).length() > r_px * 0.45 {
+                    paint_dashed_seg(sc, tc, Stroke::new(1.2, hl_col));
+                }
+                painter.circle_stroke(tc, r_px, Stroke::new(1.6, hl_col));
+            }
+        }
     };
 
     if item.shadow {
@@ -4519,5 +5173,63 @@ pub(crate) fn paint_annotation_item(
             painter.circle_filled(hp, 4.0, Color32::WHITE);
             painter.circle_stroke(hp, 4.0, Stroke::new(1.4, theme::ACCENT));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_toolbar_grouping_covers_all_tools_and_shrinks_width() {
+        assert!(estimated_snip_toolbar_width(false) <= 540.0);
+        assert!(estimated_snip_toolbar_width(true) <= 600.0);
+
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Rectangle),
+            Some(ToolSlotGroup::Shape)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Ellipse),
+            Some(ToolSlotGroup::Shape)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Select),
+            Some(ToolSlotGroup::Shape)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Freehand),
+            Some(ToolSlotGroup::Draw)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Highlighter),
+            Some(ToolSlotGroup::Draw)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Mosaic),
+            Some(ToolSlotGroup::Focus)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Blur),
+            Some(ToolSlotGroup::Focus)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Spotlight),
+            Some(ToolSlotGroup::Focus)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Loupe),
+            Some(ToolSlotGroup::Focus)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::Text),
+            Some(ToolSlotGroup::Text)
+        );
+        assert_eq!(
+            tool_slot_group(AnnotationTool::StepNumber),
+            Some(ToolSlotGroup::Text)
+        );
+        assert_eq!(tool_slot_group(AnnotationTool::Arrow), None);
+        assert_eq!(tool_slot_group(AnnotationTool::Eraser), None);
     }
 }

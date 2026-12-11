@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
     InvalidateRect, MonitorFromPoint, RoundRect, ScreenToClient, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -58,6 +59,7 @@ pub enum PinMenuAction {
     FlipH,
     FlipV,
     ToggleBeautify,
+    ToggleWatermark,
     ResetView,
     ToggleTopmost,
     ToggleCollapse,
@@ -85,6 +87,7 @@ pub struct PinMenuSpec {
     pub crop_mode: bool,
     pub color_pick_mode: bool,
     pub beautify_enabled: bool,
+    pub watermark_enabled: bool,
     pub compare_mode: bool,
     pub always_on_top: bool,
     pub collapsed: bool,
@@ -243,7 +246,7 @@ fn apply_win11_menu_chrome(hwnd: HWND) {
             &corner as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let border = COLORREF(0x00DE_DEDE);
+        let border = COLORREF(0x00E8_E4E2);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -327,13 +330,13 @@ fn nearest_preset_match(cur: f32, presets: &[f32]) -> usize {
 }
 
 fn build_main_menu_layout(spec: &PinMenuSpec, scale: f32) -> MenuSurfaceLayout {
-    let width = px(256, scale);
-    let pad_x = px(6, scale);
-    let pad_y = px(6, scale);
+    let width = px(258, scale);
+    let pad_x = px(8, scale);
+    let pad_y = px(8, scale);
     let inner_w = width - pad_x * 2;
 
-    let tile_h = px(48, scale);
-    let tile_gap = px(4, scale);
+    let tile_h = px(50, scale);
+    let tile_gap = px(5, scale);
     let tile_count = 5_i32;
     let tile_w = (inner_w - tile_gap * (tile_count - 1)) / tile_count;
     let tile_defs: [(&'static str, &'static str, bool, bool, PinMenuAction); 5] = [
@@ -380,8 +383,8 @@ fn build_main_menu_layout(spec: &PinMenuSpec, scale: f32) -> MenuSurfaceLayout {
         tx += w_here + tile_gap;
     }
 
-    let quick_divider_y = Some(pad_y + tile_h + px(5, scale));
-    let mut rb = RowBuilder::new(width, pad_x, pad_y + tile_h + px(10, scale), scale);
+    let quick_divider_y = Some(pad_y + tile_h + px(6, scale));
+    let mut rb = RowBuilder::new(width, pad_x, pad_y + tile_h + px(12, scale), scale);
 
     if let Some(err) = &spec.ocr_error {
         rb.push_banner(
@@ -515,8 +518,8 @@ impl RowBuilder {
             width,
             pad_x,
             y: start_y,
-            row_h: px(32, scale),
-            sep_h: px(9, scale),
+            row_h: px(34, scale),
+            sep_h: px(11, scale),
             rows: Vec::new(),
         }
     }
@@ -621,12 +624,12 @@ impl RowBuilder {
 
 fn build_submenu_layout(spec: &PinMenuSpec, id: SubmenuId, scale: f32) -> MenuSurfaceLayout {
     let width = match id {
-        SubmenuId::TextTools | SubmenuId::ScaleDisplay => px(228, scale),
-        SubmenuId::Transform => px(214, scale),
-        SubmenuId::Opacity => px(190, scale),
+        SubmenuId::TextTools | SubmenuId::ScaleDisplay => px(244, scale),
+        SubmenuId::Transform => px(224, scale),
+        SubmenuId::Opacity => px(200, scale),
     };
-    let pad_x = px(6, scale);
-    let pad_y = px(6, scale);
+    let pad_x = px(8, scale);
+    let pad_y = px(8, scale);
     let mut rb = RowBuilder::new(width, pad_x, pad_y, scale);
 
     match id {
@@ -733,6 +736,16 @@ fn build_submenu_layout(spec: &PinMenuSpec, id: SubmenuId, scale: f32) -> MenuSu
                 true,
                 false,
                 PinMenuAction::ToggleBeautify,
+            );
+            rb.push_action(
+                "\u{E8F3}",
+                spec.watermark_enabled,
+                "自定义文字水印",
+                "",
+                None,
+                true,
+                false,
+                PinMenuAction::ToggleWatermark,
             );
             rb.push_sep();
             rb.push_action(
@@ -877,7 +890,7 @@ fn paint_menu_surface(
         let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, mem_bmp.into());
 
-        // Crisp white Fluent 2 surface background
+        // Crisp macOS / CleanShot X minimal-light surface background
         let bg_brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
         let _ = FillRect(mem_dc, &rc, bg_brush);
         let _ = DeleteObject(bg_brush.into());
@@ -912,14 +925,14 @@ fn paint_menu_surface(
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-            w!("Microsoft YaHei UI"),
+            w!("Noto Sans SC"),
         );
         let small_font = CreateFontW(
             -px(11, scale),
             0,
             0,
             0,
-            400,
+            500,
             0,
             0,
             0,
@@ -928,16 +941,16 @@ fn paint_menu_surface(
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-            w!("Microsoft YaHei UI"),
+            w!("Noto Sans SC"),
         );
 
         let _ = SetBkMode(mem_dc, TRANSPARENT);
-        let col_text = COLORREF(0x001A_1A1A);
-        let col_sec = COLORREF(0x005C_5C5C);
-        let col_muted = COLORREF(0x007A_7A7A);
-        let col_disabled = COLORREF(0x00AE_AEAE);
-        let col_accent = COLORREF(0x00C0_6700); // RGB(0, 103, 192)
-        let col_danger = COLORREF(0x001C_2BC4); // RGB(196, 43, 28)
+        let col_text = COLORREF(0x0017_1414); // #141417
+        let col_sec = COLORREF(0x005B_5252); // #52525B
+        let col_muted = COLORREF(0x007A_7171); // #71717A
+        let col_disabled = COLORREF(0x00AA_A1A1); // #A1A1AA
+        let col_accent = COLORREF(0x00EB_6325); // #2563EB
+        let col_danger = COLORREF(0x0026_26DC); // #DC2626
 
         let draw_round_box = |r: RECT, fill: COLORREF, border: COLORREF, radius: i32| {
             let b = CreateSolidBrush(fill);
@@ -951,22 +964,24 @@ fn paint_menu_surface(
             let _ = DeleteObject(p.into());
         };
 
-        let radius_row = px(6, scale).max(4);
-        let radius_pill = px(10, scale).max(6);
+        let radius_tile = px(8, scale).max(5);
+        let radius_row = px(7, scale).max(4);
+        let radius_pill = px(11, scale).max(6);
+        let radius_hint = px(5, scale).max(4);
 
-        // Top quick-action tiles
+        // Top quick-action tiles (borderless flat minimal pills)
         for (i, tile) in layout.quick_tiles.iter().enumerate() {
             let hovered = hovered_tile == Some(i);
-            let (fill, border) = if tile.danger && hovered {
-                (COLORREF(0x00EA_ECFD), COLORREF(0x00D8_DDF9))
+            let fill = if tile.danger && hovered {
+                COLORREF(0x00F2_F2FE) // #FEF2F2
             } else if tile.active {
-                (COLORREF(0x00FB_F3EB), COLORREF(0x00EE_D9C2))
+                COLORREF(0x00FF_F4EF) // #EFF4FF
             } else if hovered {
-                (COLORREF(0x00F6_F4F3), COLORREF(0x00EC_EAEA))
+                COLORREF(0x00EF_ECEA) // #EAECEF
             } else {
-                (COLORREF(0x00FA_F8F7), COLORREF(0x00F0_EEEE))
+                COLORREF(0x00F6_F4F4) // #F4F4F6
             };
-            draw_round_box(tile.rect, fill, border, radius_row);
+            draw_round_box(tile.rect, fill, fill, radius_tile);
 
             let fg = if tile.danger && hovered {
                 col_danger
@@ -982,9 +997,9 @@ fn paint_menu_surface(
             let _ = SetTextColor(mem_dc, fg);
             let mut icon_rc = RECT {
                 left: tile.rect.left,
-                top: tile.rect.top + px(5, scale),
+                top: tile.rect.top + px(6, scale),
                 right: tile.rect.right,
-                bottom: tile.rect.top + px(26, scale),
+                bottom: tile.rect.top + px(27, scale),
             };
             let mut iw: Vec<u16> = tile.icon.encode_utf16().collect();
             let _ = DrawTextW(
@@ -997,7 +1012,7 @@ fn paint_menu_surface(
             let _ = SelectObject(mem_dc, small_font.into());
             let mut lbl_rc = RECT {
                 left: tile.rect.left,
-                top: tile.rect.top + px(26, scale),
+                top: tile.rect.top + px(27, scale),
                 right: tile.rect.right,
                 bottom: tile.rect.bottom - px(4, scale),
             };
@@ -1018,7 +1033,7 @@ fn paint_menu_surface(
                 right: layout.width - layout.pad_x - px(4, scale),
                 bottom: div_y + 1,
             };
-            let db = CreateSolidBrush(COLORREF(0x00EC_E9E8));
+            let db = CreateSolidBrush(COLORREF(0x00F2_EEEC)); // #ECEEF2
             let _ = FillRect(mem_dc, &div_rc, db);
             let _ = DeleteObject(db.into());
         }
@@ -1029,12 +1044,12 @@ fn paint_menu_surface(
                 RowKind::Separator => {
                     let sy = (row.rect.top + row.rect.bottom) / 2;
                     let sep_rc = RECT {
-                        left: row.rect.left + px(8, scale),
+                        left: row.rect.left + px(10, scale),
                         top: sy,
-                        right: row.rect.right - px(8, scale),
+                        right: row.rect.right - px(10, scale),
                         bottom: sy + 1,
                     };
-                    let db = CreateSolidBrush(COLORREF(0x00EC_E9E8));
+                    let db = CreateSolidBrush(COLORREF(0x00F2_EEEC)); // #ECEEF2
                     let _ = FillRect(mem_dc, &sep_rc, db);
                     let _ = DeleteObject(db.into());
                     continue;
@@ -1042,8 +1057,8 @@ fn paint_menu_surface(
                 RowKind::Banner => {
                     draw_round_box(
                         row.rect,
-                        COLORREF(0x00EE_EFFC),
-                        COLORREF(0x00DC_DDF6),
+                        COLORREF(0x00F2_F2FE),
+                        COLORREF(0x00F2_F2FE),
                         radius_row,
                     );
                     let old_f = SelectObject(mem_dc, small_font.into());
@@ -1073,19 +1088,19 @@ fn paint_menu_surface(
             );
             let is_hovered = (hovered_row == Some(i) && row.enabled) || is_sub_open;
             if is_hovered {
-                let (fill, border) = if row.danger {
-                    (COLORREF(0x00EA_ECFD), COLORREF(0x00EA_ECFD))
+                let fill = if row.danger {
+                    COLORREF(0x00F2_F2FE) // #FEF2F2
                 } else {
-                    (COLORREF(0x00F6_F4F3), COLORREF(0x00F6_F4F3))
+                    COLORREF(0x00F6_F4F3) // #F3F4F6
                 };
-                draw_round_box(row.rect, fill, border, radius_row);
+                draw_round_box(row.rect, fill, fill, radius_row);
             }
 
             let old_f = SelectObject(mem_dc, icon_font.into());
             let icon_rect = RECT {
-                left: row.rect.left + px(6, scale),
+                left: row.rect.left + px(7, scale),
                 top: row.rect.top,
-                right: row.rect.left + px(30, scale),
+                right: row.rect.left + px(31, scale),
                 bottom: row.rect.bottom,
             };
             if row.checked {
@@ -1111,6 +1126,8 @@ fn paint_menu_surface(
                         col_disabled
                     } else if row.danger {
                         col_danger
+                    } else if is_hovered {
+                        col_text
                     } else {
                         col_sec
                     },
@@ -1135,16 +1152,16 @@ fn paint_menu_surface(
             let _ = SetTextColor(mem_dc, label_fg);
             let has_chevron = matches!(row.kind, RowKind::Submenu { .. });
             let right_reserve = if has_chevron {
-                px(56, scale)
+                px(58, scale)
             } else if row.pill_badge.is_some() {
-                px(62, scale)
+                px(64, scale)
             } else if !row.right_hint.is_empty() {
-                px(86, scale)
+                px(92, scale)
             } else {
                 px(10, scale)
             };
             let mut lbl_rc = RECT {
-                left: row.rect.left + px(34, scale),
+                left: row.rect.left + px(35, scale),
                 top: row.rect.top,
                 right: (row.rect.right - right_reserve).max(row.rect.left + px(40, scale)),
                 bottom: row.rect.bottom,
@@ -1158,8 +1175,8 @@ fn paint_menu_surface(
             );
 
             if let Some(badge) = &row.pill_badge {
-                let bw = px(48, scale);
-                let bh = px(18, scale);
+                let bw = px(50, scale);
+                let bh = px(20, scale);
                 let by = (row.rect.top + row.rect.bottom - bh) / 2;
                 let brc = RECT {
                     left: row.rect.right - px(10, scale) - bw,
@@ -1169,8 +1186,8 @@ fn paint_menu_surface(
                 };
                 draw_round_box(
                     brc,
-                    COLORREF(0x00FB_F3EB),
-                    COLORREF(0x00EE_D9C2),
+                    COLORREF(0x00FF_F4EF),
+                    COLORREF(0x00FF_F4EF),
                     radius_pill,
                 );
                 let _ = SelectObject(mem_dc, small_font.into());
@@ -1190,7 +1207,7 @@ fn paint_menu_surface(
                     let mut val_rc = RECT {
                         left: row.rect.left + px(96, scale),
                         top: row.rect.top,
-                        right: row.rect.right - px(24, scale),
+                        right: row.rect.right - px(25, scale),
                         bottom: row.rect.bottom,
                     };
                     let mut vw: Vec<u16> = row.right_hint.encode_utf16().collect();
@@ -1202,7 +1219,7 @@ fn paint_menu_surface(
                     );
                 }
                 let _ = SelectObject(mem_dc, icon_font.into());
-                let _ = SetTextColor(mem_dc, col_sec);
+                let _ = SetTextColor(mem_dc, col_muted);
                 let mut ch_rc = RECT {
                     left: row.rect.right - px(22, scale),
                     top: row.rect.top,
@@ -1218,19 +1235,37 @@ fn paint_menu_surface(
                 );
             } else if !row.right_hint.is_empty() {
                 let _ = SelectObject(mem_dc, small_font.into());
-                let _ = SetTextColor(mem_dc, if row.enabled { col_muted } else { col_disabled });
-                let mut sc_rc = RECT {
-                    left: row.rect.left + px(96, scale),
-                    top: row.rect.top,
-                    right: row.rect.right - px(10, scale),
-                    bottom: row.rect.bottom,
-                };
+                let mut measure_rc = RECT::default();
                 let mut sw: Vec<u16> = row.right_hint.encode_utf16().collect();
                 let _ = DrawTextW(
                     mem_dc,
                     &mut sw,
-                    &mut sc_rc,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    &mut measure_rc,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let pill_w =
+                    (measure_rc.right - measure_rc.left + px(12, scale)).max(px(22, scale));
+                let pill_h = px(20, scale);
+                let pill_y = (row.rect.top + row.rect.bottom - pill_h) / 2;
+                let pill_rc = RECT {
+                    left: row.rect.right - px(8, scale) - pill_w,
+                    top: pill_y,
+                    right: row.rect.right - px(8, scale),
+                    bottom: pill_y + pill_h,
+                };
+                let pill_bg = if is_hovered {
+                    COLORREF(0x00FF_FFFF)
+                } else {
+                    COLORREF(0x00F6_F4F4)
+                };
+                draw_round_box(pill_rc, pill_bg, pill_bg, radius_hint);
+                let _ = SetTextColor(mem_dc, if row.enabled { col_muted } else { col_disabled });
+                let mut draw_rc = pill_rc;
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut sw,
+                    &mut draw_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
 
@@ -1714,6 +1749,7 @@ mod tests {
             crop_mode: false,
             color_pick_mode: false,
             beautify_enabled: false,
+            watermark_enabled: false,
             compare_mode: false,
             always_on_top: true,
             collapsed: false,

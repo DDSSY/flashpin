@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod cursor;
 pub mod gdi;
 pub mod geometry;
@@ -9,6 +10,7 @@ pub mod mp4_rec;
 pub mod stitch;
 pub mod wgc;
 
+pub use audio::{AudioCaptureConfig, AudioMixerCapture, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 pub use cursor::{composite_system_cursor, draw_click_ripple, draw_keystroke_hud};
 pub use geometry::{
     clamp_rect_to_desktop, physical_to_monitor_local, rotated_dimensions, Point, Rect,
@@ -17,7 +19,7 @@ pub use geometry::{
 pub use gif_rec::GifRecorder;
 pub use image_buf::{tonemap_rgba16f_to_bgra8, CapturedImage};
 pub use monitor::{enumerate_monitors, MonitorInfo};
-pub use mp4_rec::Mp4Recorder;
+pub use mp4_rec::{Mp4AudioOptions, Mp4Recorder};
 pub use stitch::{ScrollDirection, ScrollStitcher, StitchOutcome};
 pub use wgc::{start_monitor_stream, warm_wgc_worker, WgcStreamSession};
 

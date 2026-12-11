@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, HBITMAP, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, FF_SWISS, HBITMAP, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -81,10 +81,11 @@ const CMD_RECORD: u32 = 1012;
 const CMD_RESTORE_PIN: u32 = 1013;
 const CMD_CHECK_UPDATE: u32 = 1014;
 const TRAY_MENU_CLASS: PCWSTR = w!("FlashPinTrayMenuClass");
+const BASE_MENU_HEADER_H: i32 = 34;
 const BASE_MENU_ITEM_H: i32 = 34;
-const BASE_MENU_SEP_H: i32 = 9;
-const BASE_MENU_PAD_Y: i32 = 6;
-const BASE_MENU_WIDTH: i32 = 272;
+const BASE_MENU_SEP_H: i32 = 11;
+const BASE_MENU_PAD_Y: i32 = 8;
+const BASE_MENU_WIDTH: i32 = 264;
 
 pub(crate) struct TrayConfig {
     pub engine: OcrEngineKind,
@@ -683,6 +684,7 @@ struct TrayMenuEntry {
     label: String,
     hotkey: String,
     is_sep: bool,
+    is_header: bool,
     is_danger: bool,
     top_y: i32,
     bottom_y: i32,
@@ -698,7 +700,7 @@ struct TrayMenuPopupState {
 fn hit_test_menu_item(items: &[TrayMenuEntry], y: i32) -> Option<usize> {
     items
         .iter()
-        .position(|it| !it.is_sep && y >= it.top_y && y < it.bottom_y)
+        .position(|it| !it.is_sep && !it.is_header && y >= it.top_y && y < it.bottom_y)
 }
 
 unsafe extern "system" fn tray_menu_wnd_proc(
@@ -810,9 +812,10 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             let old_bmp = SelectObject(mem_dc, mem_bmp.into());
 
             let bg_brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
-            let hover_brush = CreateSolidBrush(COLORREF(0x00F3_F4F6)); // #F6F4F3 in BGR
-            let danger_hover_brush = CreateSolidBrush(COLORREF(0x00EA_ECFD)); // #FDECEA in BGR
-            let sep_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00EC_E9E8));
+            let hover_brush = CreateSolidBrush(COLORREF(0x00F6_F4F3)); // #F3F4F6 in BGR
+            let danger_hover_brush = CreateSolidBrush(COLORREF(0x00F2_F2FE)); // #FEF2F2 in BGR
+            let pill_brush = CreateSolidBrush(COLORREF(0x00F6_F4F4)); // #F4F4F6 in BGR
+            let sep_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00F2_EEEC)); // #ECEEF2 in BGR
 
             let _ = FillRect(mem_dc, &rc, bg_brush);
 
@@ -823,7 +826,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
 
                 let icon_font = CreateFontW(
-                    -sc(14.5).max(12),
+                    -sc(14.0).max(12),
                     0,
                     0,
                     0,
@@ -852,14 +855,14 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                    w!("Microsoft YaHei UI"),
+                    w!("Noto Sans SC"),
                 );
-                let hk_font = CreateFontW(
-                    -sc(11.0).max(10),
+                let header_font = CreateFontW(
+                    -sc(12.5).max(11),
                     0,
                     0,
                     0,
-                    400,
+                    500,
                     0,
                     0,
                     0,
@@ -868,12 +871,29 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                    w!("Microsoft YaHei UI"),
+                    w!("Noto Sans SC"),
+                );
+                let hk_font = CreateFontW(
+                    -sc(11.0).max(10),
+                    0,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                    w!("Noto Sans SC"),
                 );
 
                 let old_font = SelectObject(mem_dc, label_font.into());
-                let pad_x = sc(6.0);
-                let radius = sc(6.0);
+                let pad_x = sc(8.0);
+                let radius = sc(7.0);
+                let pill_radius = sc(5.0);
                 for (idx, item) in state.items.iter().enumerate() {
                     if item.is_sep {
                         let cy = (item.top_y + item.bottom_y) / 2;
@@ -883,18 +903,48 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                         let _ = SelectObject(mem_dc, old_p);
                         continue;
                     }
+                    if item.is_header {
+                        SelectObject(mem_dc, header_font.into());
+                        let _ = SetTextColor(mem_dc, COLORREF(0x0017_1414)); // #141417
+                        let mut h_rc = RECT {
+                            left: sc(14.0),
+                            top: item.top_y,
+                            right: rc.right - sc(74.0),
+                            bottom: item.bottom_y,
+                        };
+                        let mut w_hdr: Vec<u16> = item.label.encode_utf16().collect();
+                        let _ = DrawTextW(
+                            mem_dc,
+                            &mut w_hdr,
+                            &mut h_rc,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        );
+                        if !item.hotkey.is_empty() {
+                            SelectObject(mem_dc, hk_font.into());
+                            let _ = SetTextColor(mem_dc, COLORREF(0x007A_7171)); // #71717A
+                            let mut v_rc = RECT {
+                                left: rc.right - sc(80.0),
+                                top: item.top_y,
+                                right: rc.right - sc(14.0),
+                                bottom: item.bottom_y,
+                            };
+                            let mut w_ver: Vec<u16> = item.hotkey.encode_utf16().collect();
+                            let _ = DrawTextW(
+                                mem_dc,
+                                &mut w_ver,
+                                &mut v_rc,
+                                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                            );
+                        }
+                        continue;
+                    }
 
                     let hovered = state.hovered_idx == Some(idx);
                     if hovered {
-                        let fill_b = if item.is_danger {
-                            danger_hover_brush
+                        let (fill_b, border_c) = if item.is_danger {
+                            (danger_hover_brush, COLORREF(0x00F2_F2FE))
                         } else {
-                            hover_brush
-                        };
-                        let border_c = if item.is_danger {
-                            COLORREF(0x00EA_ECFD)
-                        } else {
-                            COLORREF(0x00F3_F4F6)
+                            (hover_brush, COLORREF(0x00F6_F4F3))
                         };
                         let h_pen = CreatePen(PS_SOLID, 1, border_c);
                         let old_p = SelectObject(mem_dc, h_pen.into());
@@ -902,9 +952,9 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                         let _ = RoundRect(
                             mem_dc,
                             pad_x,
-                            item.top_y + sc(2.0),
+                            item.top_y + sc(1.0),
                             rc.right - pad_x,
-                            item.bottom_y - sc(2.0),
+                            item.bottom_y - sc(1.0),
                             radius,
                             radius,
                         );
@@ -913,28 +963,26 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                         let _ = DeleteObject(h_pen.into());
                     }
 
-                    let text_col = if item.is_danger && hovered {
-                        COLORREF(0x001C_2BC4) // #C42B1C
-                    } else if item.is_danger {
-                        COLORREF(0x002B_38C4)
+                    let text_col = if item.is_danger {
+                        COLORREF(0x0026_26DC) // #DC2626
                     } else {
-                        COLORREF(0x001A_1A1A) // #1A1A1A
+                        COLORREF(0x0017_1414) // #141417
                     };
                     let icon_col = if item.is_danger {
                         text_col
                     } else if hovered {
-                        COLORREF(0x00C0_6700) // #0067C0
+                        COLORREF(0x0017_1414) // #141417
                     } else {
-                        COLORREF(0x005C_5C5C) // #5C5C5C
+                        COLORREF(0x005B_5252) // #52525B
                     };
 
                     if !item.icon.is_empty() {
                         SelectObject(mem_dc, icon_font.into());
                         let _ = SetTextColor(mem_dc, icon_col);
                         let mut ic_rc = RECT {
-                            left: sc(12.0),
+                            left: sc(14.0),
                             top: item.top_y,
-                            right: sc(36.0),
+                            right: sc(38.0),
                             bottom: item.bottom_y,
                         };
                         let mut w_ic: Vec<u16> = item.icon.encode_utf16().collect();
@@ -949,12 +997,12 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                     SelectObject(mem_dc, label_font.into());
                     let _ = SetTextColor(mem_dc, text_col);
                     let mut lbl_rc = RECT {
-                        left: sc(40.0),
+                        left: sc(42.0),
                         top: item.top_y,
                         right: if item.hotkey.is_empty() {
-                            rc.right - sc(12.0)
+                            rc.right - sc(14.0)
                         } else {
-                            rc.right - sc(92.0)
+                            rc.right - sc(102.0)
                         },
                         bottom: item.bottom_y,
                     };
@@ -968,25 +1016,66 @@ unsafe extern "system" fn tray_menu_wnd_proc(
 
                     if !item.hotkey.is_empty() {
                         SelectObject(mem_dc, hk_font.into());
-                        let _ = SetTextColor(mem_dc, COLORREF(0x007A_7A7A));
-                        let mut hk_rc = RECT {
-                            left: rc.right - sc(102.0),
-                            top: item.top_y,
-                            right: rc.right - sc(14.0),
-                            bottom: item.bottom_y,
-                        };
+                        let mut meas = RECT::default();
                         let mut w_hk: Vec<u16> = item.hotkey.encode_utf16().collect();
                         let _ = DrawTextW(
                             mem_dc,
                             &mut w_hk,
+                            &mut meas,
+                            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        let pill_w = (meas.right - meas.left + sc(12.0)).max(sc(22.0));
+                        let pill_h = sc(20.0);
+                        let pill_y = (item.top_y + item.bottom_y - pill_h) / 2;
+                        let pill_r = rc.right - sc(14.0);
+                        let pill_l = pill_r - pill_w;
+                        let pill_c = if hovered {
+                            COLORREF(0x00FF_FFFF)
+                        } else {
+                            COLORREF(0x00F6_F4F4)
+                        };
+                        let h_pen = CreatePen(PS_SOLID, 1, pill_c);
+                        let old_p = SelectObject(mem_dc, h_pen.into());
+                        let old_b = SelectObject(
+                            mem_dc,
+                            if hovered {
+                                bg_brush.into()
+                            } else {
+                                pill_brush.into()
+                            },
+                        );
+                        let _ = RoundRect(
+                            mem_dc,
+                            pill_l,
+                            pill_y,
+                            pill_r,
+                            pill_y + pill_h,
+                            pill_radius,
+                            pill_radius,
+                        );
+                        let _ = SelectObject(mem_dc, old_b);
+                        let _ = SelectObject(mem_dc, old_p);
+                        let _ = DeleteObject(h_pen.into());
+
+                        let _ = SetTextColor(mem_dc, COLORREF(0x007A_7171)); // #71717A
+                        let mut hk_rc = RECT {
+                            left: pill_l,
+                            top: pill_y,
+                            right: pill_r,
+                            bottom: pill_y + pill_h,
+                        };
+                        let _ = DrawTextW(
+                            mem_dc,
+                            &mut w_hk,
                             &mut hk_rc,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                         );
                     }
                 }
                 let _ = SelectObject(mem_dc, old_font);
                 let _ = DeleteObject(icon_font.into());
                 let _ = DeleteObject(label_font.into());
+                let _ = DeleteObject(header_font.into());
                 let _ = DeleteObject(hk_font.into());
             }
 
@@ -998,6 +1087,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             let _ = DeleteObject(sep_pen.into());
             let _ = DeleteObject(hover_brush.into());
             let _ = DeleteObject(danger_hover_brush.into());
+            let _ = DeleteObject(pill_brush.into());
             let _ = DeleteObject(bg_brush.into());
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1130,12 +1220,23 @@ fn show_tray_menu(hwnd: HWND) {
     };
     let toggle_icon = if pins_hidden { "\u{E7B3}" } else { "\u{ED1A}" };
 
-    let raw_items: Vec<(u32, &'static str, String, String, bool, bool)> = vec![
+    let raw_items: Vec<(u32, &'static str, String, String, bool, bool, bool)> = vec![
+        (
+            0,
+            "",
+            "闪贴 FlashPin".into(),
+            concat!("v", env!("CARGO_PKG_VERSION")).into(),
+            false,
+            true,
+            false,
+        ),
+        (0, "", String::new(), String::new(), true, false, false),
         (
             CMD_SNIP,
             "\u{E8C6}",
             "区域截图".into(),
             snip_lbl,
+            false,
             false,
             false,
         ),
@@ -1146,6 +1247,7 @@ fn show_tray_menu(hwnd: HWND) {
             ocr_lbl,
             false,
             false,
+            false,
         ),
         (
             CMD_RECORD,
@@ -1154,13 +1256,15 @@ fn show_tray_menu(hwnd: HWND) {
             rec_lbl,
             false,
             false,
+            false,
         ),
-        (0, "", String::new(), String::new(), true, false),
+        (0, "", String::new(), String::new(), true, false, false),
         (
             CMD_PIN_CLIP,
             "\u{E77F}",
             "贴剪贴板内容".into(),
             pin_lbl,
+            false,
             false,
             false,
         ),
@@ -1171,12 +1275,14 @@ fn show_tray_menu(hwnd: HWND) {
             toggle_lbl,
             false,
             false,
+            false,
         ),
         (
             CMD_RESTORE_PIN,
             "\u{E7A7}",
             "恢复最近关闭的贴图".into(),
             "Ctrl+Shift+T".into(),
+            false,
             false,
             false,
         ),
@@ -1187,13 +1293,15 @@ fn show_tray_menu(hwnd: HWND) {
             String::new(),
             false,
             false,
+            false,
         ),
-        (0, "", String::new(), String::new(), true, false),
+        (0, "", String::new(), String::new(), true, false, false),
         (
             CMD_SETTINGS,
             "\u{E713}",
             "偏好设置与快捷键...".into(),
             String::new(),
+            false,
             false,
             false,
         ),
@@ -1204,6 +1312,7 @@ fn show_tray_menu(hwnd: HWND) {
             String::new(),
             false,
             false,
+            false,
         ),
         (
             CMD_OPEN_SAVE_DIR,
@@ -1212,13 +1321,15 @@ fn show_tray_menu(hwnd: HWND) {
             String::new(),
             false,
             false,
+            false,
         ),
-        (0, "", String::new(), String::new(), true, false),
+        (0, "", String::new(), String::new(), true, false, false),
         (
             CMD_EXIT,
             "\u{E7E8}",
             "退出 闪贴 (FlashPin)".into(),
             String::new(),
+            false,
             false,
             true,
         ),
@@ -1276,19 +1387,27 @@ fn show_tray_menu(hwnd: HWND) {
         let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
         let menu_w = (BASE_MENU_WIDTH as f32 * scale).round() as i32;
         let pad_y = (BASE_MENU_PAD_Y as f32 * scale).round() as i32;
+        let header_h = (BASE_MENU_HEADER_H as f32 * scale).round() as i32;
         let item_h = (BASE_MENU_ITEM_H as f32 * scale).round() as i32;
         let sep_h = (BASE_MENU_SEP_H as f32 * scale).round() as i32;
 
         let mut cur_y = pad_y;
         let mut items = Vec::with_capacity(raw_items.len());
-        for (id, icon, label, hotkey, is_sep, is_danger) in raw_items {
-            let h = if is_sep { sep_h } else { item_h };
+        for (id, icon, label, hotkey, is_sep, is_header, is_danger) in raw_items {
+            let h = if is_sep {
+                sep_h
+            } else if is_header {
+                header_h
+            } else {
+                item_h
+            };
             items.push(TrayMenuEntry {
                 id,
                 icon,
                 label,
                 hotkey,
                 is_sep,
+                is_header,
                 is_danger,
                 top_y: cur_y,
                 bottom_y: cur_y + h,
@@ -1334,7 +1453,7 @@ fn show_tray_menu(hwnd: HWND) {
             &corner_pref as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let dwm_border = COLORREF(0x00DE_DEDE);
+        let dwm_border = COLORREF(0x00E8_E4E2);
         let _ = DwmSetWindowAttribute(
             menu_hwnd,
             DWMWA_BORDER_COLOR,

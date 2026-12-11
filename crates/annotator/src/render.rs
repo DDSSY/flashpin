@@ -138,6 +138,22 @@ pub fn render_annotations(base: &CapturedImage, items: &[AnnotationItem]) -> Cap
                 }
                 draw_step_number(&mut out, *center, *number, *radius, item.color);
             }
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                zoom,
+            } => {
+                apply_loupe(
+                    &mut out,
+                    *source,
+                    *target,
+                    *radius,
+                    *zoom,
+                    item.stroke_px,
+                    item.color,
+                );
+            }
         }
     }
 
@@ -254,10 +270,187 @@ pub fn render_pixel_effects_only(base: &CapturedImage, items: &[AnnotationItem])
             AnnotationShape::Spotlight { rect, dim_alpha } => {
                 apply_spotlight(&mut out, *rect, *dim_alpha);
             }
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                zoom,
+            } => {
+                apply_loupe(
+                    &mut out,
+                    *source,
+                    *target,
+                    *radius,
+                    *zoom,
+                    item.stroke_px,
+                    item.color,
+                );
+            }
             _ => {}
         }
     }
     out
+}
+
+pub(crate) fn blend_pixel_public(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    color: RgbaColor,
+    coverage: f32,
+) {
+    blend_pixel(img, x, y, color, coverage);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_loupe(
+    img: &mut CapturedImage,
+    source: (f32, f32),
+    target: (f32, f32),
+    radius: f32,
+    zoom: f32,
+    stroke_px: f32,
+    color: RgbaColor,
+) {
+    if img.width == 0 || img.height == 0 {
+        return;
+    }
+    let snapshot = img.clone();
+    let r = radius.clamp(32.0, 180.0);
+    let z = zoom.clamp(1.5, 5.0);
+    let ring_w = stroke_px.clamp(2.0, 4.5);
+    let src_r = (r / z).clamp(10.0, r * 0.7);
+
+    let dx_st = target.0 - source.0;
+    let dy_st = target.1 - source.1;
+    let dist_st = (dx_st * dx_st + dy_st * dy_st).sqrt();
+
+    if dist_st > r * 0.45 {
+        // Draw source focus ring and crisp connector before lens bubble.
+        draw_circle_stroke(img, source, src_r, 2.0, color);
+        if dist_st > src_r + r + 2.0 {
+            let ux = dx_st / dist_st;
+            let uy = dy_st / dist_st;
+            let p0 = (source.0 + ux * (src_r + 1.0), source.1 + uy * (src_r + 1.0));
+            let p1 = (target.0 - ux * r, target.1 - uy * r);
+            draw_capsule_segment(img, p0, p1, 1.1, color);
+        }
+    }
+
+    // Soft circular drop shadow under lens
+    let shadow_spread = 14.0_f32;
+    let shadow_cy = target.1 + 4.0;
+    let s_pad = (r + shadow_spread + 2.0).ceil() as i32;
+    let s_min_x = (target.0.floor() as i32 - s_pad).max(0);
+    let s_max_x = (target.0.ceil() as i32 + s_pad + 1).min(img.width as i32);
+    let s_min_y = (shadow_cy.floor() as i32 - s_pad).max(0);
+    let s_max_y = (shadow_cy.ceil() as i32 + s_pad + 1).min(img.height as i32);
+    for y in s_min_y..s_max_y {
+        let py = y as f32 + 0.5;
+        for x in s_min_x..s_max_x {
+            let px = x as f32 + 0.5;
+            let d = ((px - target.0).powi(2) + (py - shadow_cy).powi(2)).sqrt() - r;
+            if d > -1.0 && d < shadow_spread {
+                let norm = d.max(0.0) / shadow_spread;
+                let a = (0.30 * (-norm * norm * 3.4).exp()).clamp(0.0, 0.30);
+                blend_pixel(img, x, y, RgbaColor::new(0, 0, 0, 255), a);
+            }
+        }
+    }
+
+    // Bilinear magnified interior inside lens circle
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let max_sx = (snapshot.width - 1) as f32;
+    let max_sy = (snapshot.height - 1) as f32;
+    let l_pad = (r + ring_w + 2.0).ceil() as i32;
+    let min_x = (target.0.floor() as i32 - l_pad).max(0);
+    let max_x = (target.0.ceil() as i32 + l_pad + 1).min(w);
+    let min_y = (target.1.floor() as i32 - l_pad).max(0);
+    let max_y = (target.1.ceil() as i32 + l_pad + 1).min(h);
+
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5;
+        let dy = py - target.1;
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5;
+            let dx = px - target.0;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r + 0.75 {
+                let cov = (r + 0.75 - dist).clamp(0.0, 1.0);
+                let sx = (source.0 + dx / z).clamp(0.0, max_sx);
+                let sy = (source.1 + dy / z).clamp(0.0, max_sy);
+                let [b, g, red, _a] = sample_bilinear_bgra(&snapshot, sx, sy);
+                blend_pixel(img, x, y, RgbaColor::new(red, g, b, 255), cov);
+            }
+        }
+    }
+
+    // Subtle bright inner rim + outer colored bezel ring
+    draw_circle_stroke(
+        img,
+        target,
+        (r - ring_w * 0.5 - 1.0).max(4.0),
+        1.0,
+        RgbaColor::new(255, 255, 255, 165),
+    );
+    draw_circle_stroke(img, target, r, ring_w, color);
+}
+
+#[inline]
+fn sample_bilinear_bgra(img: &CapturedImage, sx: f32, sy: f32) -> [u8; 4] {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let x0 = (sx.floor() as usize).min(w - 1);
+    let y0 = (sy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = (sx - sx.floor()).clamp(0.0, 1.0);
+    let fy = (sy - sy.floor()).clamp(0.0, 1.0);
+
+    let i00 = (y0 * w + x0) * 4;
+    let i10 = (y0 * w + x1) * 4;
+    let i01 = (y1 * w + x0) * 4;
+    let i11 = (y1 * w + x1) * 4;
+
+    let mut out = [255u8; 4];
+    for (c, ch_out) in out.iter_mut().enumerate().take(3) {
+        let v00 = img.bgra[i00 + c] as f32;
+        let v10 = img.bgra[i10 + c] as f32;
+        let v01 = img.bgra[i01 + c] as f32;
+        let v11 = img.bgra[i11 + c] as f32;
+        let top = v00 + (v10 - v00) * fx;
+        let bot = v01 + (v11 - v01) * fx;
+        *ch_out = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn draw_circle_stroke(
+    img: &mut CapturedImage,
+    center: (f32, f32),
+    radius: f32,
+    stroke_px: f32,
+    color: RgbaColor,
+) {
+    let half = (stroke_px * 0.5).max(0.5);
+    let pad = (radius + half + 1.5).ceil() as i32;
+    let min_x = (center.0.floor() as i32 - pad).max(0);
+    let max_x = (center.0.ceil() as i32 + pad + 1).min(img.width as i32);
+    let min_y = (center.1.floor() as i32 - pad).max(0);
+    let max_y = (center.1.ceil() as i32 + pad + 1).min(img.height as i32);
+
+    for y in min_y..max_y {
+        let dy = (y as f32 + 0.5) - center.1;
+        for x in min_x..max_x {
+            let dx = (x as f32 + 0.5) - center.0;
+            let d = ((dx * dx + dy * dy).sqrt() - radius).abs();
+            if d <= half + 0.75 {
+                let cov = (half + 0.75 - d).clamp(0.0, 1.0);
+                blend_pixel(img, x, y, color, cov);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -842,30 +1035,27 @@ fn draw_highlighter(
     }
 }
 
-/// Renders Chinese/Latin text using Win32 GDI ("Microsoft YaHei UI") onto an offscreen 32bpp DIB
-/// and alpha-blends it with a subtle dark drop shadow onto `img`.
-fn draw_gdi_text(
-    img: &mut CapturedImage,
-    pos: (f32, f32),
+/// Renders Chinese/Latin text onto an alpha mask (`0..=255` per pixel) via Win32 GDI.
+pub(crate) fn rasterize_gdi_text_mask(
     content: &str,
-    font_size: f32,
-    color: RgbaColor,
-) {
+    height_px: i32,
+    weight: i32,
+) -> Option<(i32, i32, Vec<u8>)> {
     let trimmed = content.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
-        return;
+        return None;
     }
 
     let mut wide: Vec<u16> = trimmed.encode_utf16().collect();
     if wide.is_empty() {
-        return;
+        return None;
     }
 
-    let height_px = font_size.round().clamp(12.0, 96.0) as i32;
+    let height_px = height_px.clamp(12, 96);
     unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
-            return;
+            return None;
         }
 
         let text_face = if std::path::Path::new(r"C:\Windows\Fonts\NotoSansSC-VF.ttf").exists() {
@@ -878,7 +1068,7 @@ fn draw_gdi_text(
             0,
             0,
             0,
-            600, // FW_SEMIBOLD for clean legibility over screenshots without heavy bloat
+            weight,
             0,
             0,
             0,
@@ -891,7 +1081,7 @@ fn draw_gdi_text(
         );
         if font.is_invalid() {
             let _ = DeleteDC(dc);
-            return;
+            return None;
         }
 
         let old_font = SelectObject(dc, font.into());
@@ -926,7 +1116,7 @@ fn draw_gdi_text(
             let _ = SelectObject(dc, old_font);
             let _ = DeleteObject(font.into());
             let _ = DeleteDC(dc);
-            return;
+            return None;
         };
 
         if bits_ptr.is_null() {
@@ -934,7 +1124,7 @@ fn draw_gdi_text(
             let _ = SelectObject(dc, old_font);
             let _ = DeleteObject(font.into());
             let _ = DeleteDC(dc);
-            return;
+            return None;
         }
 
         let old_bmp = SelectObject(dc, dib.into());
@@ -953,41 +1143,59 @@ fn draw_gdi_text(
         DrawTextW(dc, &mut wide, &mut draw_rc, DT_NOPREFIX | DT_SINGLELINE);
 
         let dib_bytes = std::slice::from_raw_parts(bits_ptr as *const u8, buf_len);
-        let ox = pos.0.round() as i32 - 2;
-        let oy = pos.1.round() as i32 - 2;
-
-        // Pass 1: subtle 1px dark shadow for legibility on bright backgrounds.
-        let shadow = RgbaColor::new(15, 23, 42, 180);
-        for ty in 0..text_h {
-            for tx in 0..text_w {
-                let idx = ((ty as usize) * (text_w as usize) + (tx as usize)) * 4;
-                let lum = dib_bytes[idx]
-                    .max(dib_bytes[idx + 1])
-                    .max(dib_bytes[idx + 2]);
-                if lum > 0 {
-                    blend_pixel(img, ox + tx + 1, oy + ty + 1, shadow, lum as f32 / 255.0);
-                }
-            }
-        }
-
-        // Pass 2: crisp foreground text.
-        for ty in 0..text_h {
-            for tx in 0..text_w {
-                let idx = ((ty as usize) * (text_w as usize) + (tx as usize)) * 4;
-                let lum = dib_bytes[idx]
-                    .max(dib_bytes[idx + 1])
-                    .max(dib_bytes[idx + 2]);
-                if lum > 0 {
-                    blend_pixel(img, ox + tx, oy + ty, color, lum as f32 / 255.0);
-                }
-            }
-        }
+        let mask: Vec<u8> = dib_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .collect();
 
         let _ = SelectObject(dc, old_bmp);
         let _ = SelectObject(dc, old_font);
         let _ = DeleteObject(dib.into());
         let _ = DeleteObject(font.into());
         let _ = DeleteDC(dc);
+
+        Some((text_w, text_h, mask))
+    }
+}
+
+/// Renders Chinese/Latin text using Win32 GDI onto an offscreen 32bpp DIB
+/// and alpha-blends it with a subtle dark drop shadow onto `img`.
+fn draw_gdi_text(
+    img: &mut CapturedImage,
+    pos: (f32, f32),
+    content: &str,
+    font_size: f32,
+    color: RgbaColor,
+) {
+    let height_px = font_size.round().clamp(12.0, 96.0) as i32;
+    let Some((text_w, text_h, mask)) = rasterize_gdi_text_mask(content, height_px, 600) else {
+        return;
+    };
+
+    let ox = pos.0.round() as i32 - 2;
+    let oy = pos.1.round() as i32 - 2;
+
+    // Pass 1: subtle 1px dark shadow for legibility on bright backgrounds.
+    let shadow = RgbaColor::new(15, 23, 42, 180);
+    for ty in 0..text_h {
+        for tx in 0..text_w {
+            let lum = mask[(ty as usize) * (text_w as usize) + (tx as usize)];
+            if lum > 0 {
+                blend_pixel(img, ox + tx + 1, oy + ty + 1, shadow, lum as f32 / 255.0);
+            }
+        }
+    }
+
+    // Pass 2: crisp foreground text.
+    for ty in 0..text_h {
+        for tx in 0..text_w {
+            let lum = mask[(ty as usize) * (text_w as usize) + (tx as usize)];
+            if lum > 0 {
+                blend_pixel(img, ox + tx, oy + ty, color, lum as f32 / 255.0);
+            }
+        }
     }
 }
 

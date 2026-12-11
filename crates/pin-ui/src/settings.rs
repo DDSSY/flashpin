@@ -43,6 +43,11 @@ pub struct SettingsDraft {
     pub translate_fast_mode: bool,
     pub filename_template: String,
     pub play_capture_sound: bool,
+    pub record_system_audio: bool,
+    pub record_microphone: bool,
+    pub watermark_text: String,
+    pub watermark_mode: String,
+    pub watermark_opacity: u8,
     pub update_manifest_url: String,
     pub auto_check_update: bool,
 }
@@ -141,8 +146,9 @@ pub fn run_settings_window(
         .with_title("闪贴 (FlashPin) 偏好设置")
         .with_icon(crate::icons::app_icon_data())
         .with_visible(false)
-        .with_inner_size([780.0, 580.0])
-        .with_resizable(false)
+        .with_inner_size([860.0, 680.0])
+        .with_min_inner_size([760.0, 560.0])
+        .with_resizable(true)
         .with_drag_and_drop(false);
 
     let native_options = eframe::NativeOptions {
@@ -270,22 +276,16 @@ impl SettingsApp {
 
         if selected {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), theme::SURFACE_CARD);
+                .rect_filled(rect, CornerRadius::same(8), theme::SURFACE_CARD);
             ui.painter().rect_stroke(
                 rect,
-                CornerRadius::same(7),
+                CornerRadius::same(8),
                 Stroke::new(1.0, theme::BORDER_SUBTLE),
                 StrokeKind::Inside,
             );
-            let ind = egui::Rect::from_min_size(
-                egui::Pos2::new(rect.left() + 3.0, rect.top() + 9.0),
-                Vec2::new(3.0, rect.height() - 18.0),
-            );
-            ui.painter()
-                .rect_filled(ind, CornerRadius::same(2), theme::ACCENT);
         } else if resp.hovered() {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), theme::SURFACE_HOVER);
+                .rect_filled(rect, CornerRadius::same(8), theme::SURFACE_HOVER);
         }
 
         let icon_col = if selected {
@@ -300,17 +300,17 @@ impl SettingsApp {
         };
 
         let icon_rect = egui::Rect::from_min_size(
-            egui::Pos2::new(rect.left() + 14.0, rect.center().y - 8.0),
-            Vec2::splat(16.0),
+            egui::Pos2::new(rect.left() + 13.0, rect.center().y - 7.5),
+            Vec2::splat(15.0),
         );
         paint_icon(ui.painter(), icon_rect, icon, icon_col);
 
         let galley = ui.painter().layout_no_wrap(
             label.to_string(),
             egui::FontId::new(
-                13.0,
+                13.5,
                 if selected {
-                    egui::FontFamily::Name("semibold".into())
+                    egui::FontFamily::Name("medium".into())
                 } else {
                     egui::FontFamily::Proportional
                 },
@@ -318,7 +318,7 @@ impl SettingsApp {
             text_col,
         );
         ui.painter().galley(
-            egui::Pos2::new(rect.left() + 40.0, rect.center().y - galley.size().y * 0.5),
+            egui::Pos2::new(rect.left() + 38.0, rect.center().y - galley.size().y * 0.5),
             galley,
             text_col,
         );
@@ -329,14 +329,13 @@ impl SettingsApp {
     }
 
     fn draw_hotkeys_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::semibold("全局快捷键", 18.0, theme::TEXT_PRIMARY));
-        ui.label(
-            RichText::new("点击「录制」后直接按下目标按键组合；保存后常驻托盘立即热重载。")
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+        page_header(
+            ui,
+            "全局快捷键",
+            "点击「录制」后直接按下目标按键组合；保存后常驻托盘立即热重载。",
         );
-        ui.add_space(12.0);
 
+        theme::section_kicker(ui, "常用操作快捷键");
         theme::card_frame().show(ui, |ui| {
             let mut rows = [
                 (
@@ -375,7 +374,7 @@ impl SettingsApp {
                     4usize,
                     IconKind::Video,
                     "区域 GIF / MP4 录屏",
-                    "直接进入选区录屏控制",
+                    "直接进入选区录屏控制面板",
                     &mut self.draft.record_hotkey,
                     "Ctrl+Alt+G",
                 ),
@@ -383,16 +382,17 @@ impl SettingsApp {
             let total = rows.len();
             for (idx, (slot, icon, title, desc, field, preset)) in rows.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(theme::fluent_glyph(
+                    theme::icon_badge(
+                        ui,
                         icon_glyph(*icon),
-                        16.5,
                         theme::TEXT_SECONDARY,
-                    ));
-                    ui.add_space(4.0);
+                        theme::SURFACE_SUBTLE,
+                    );
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
-                        ui.set_width(184.0);
-                        ui.label(theme::semibold(*title, 13.0, theme::TEXT_PRIMARY));
-                        ui.label(RichText::new(*desc).size(11.0).color(theme::TEXT_MUTED));
+                        ui.set_width(214.0);
+                        ui.label(theme::medium(*title, 13.5, theme::TEXT_PRIMARY));
+                        ui.label(RichText::new(*desc).size(11.5).color(theme::TEXT_MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -417,23 +417,20 @@ impl SettingsApp {
                     });
                 });
                 if idx + 1 < total {
-                    ui.add_space(7.0);
-                    ui.separator();
-                    ui.add_space(7.0);
+                    theme::hairline_divider_inset(ui, 38.0);
                 }
             }
         });
     }
 
     fn draw_general_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::semibold("常规与保存", 18.0, theme::TEXT_PRIMARY));
-        ui.label(
-            RichText::new("配置开机自启、鼠标光标捕获及截图默认保存目录。")
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+        page_header(
+            ui,
+            "常规与保存",
+            "配置开机自启、鼠标光标捕获、文件命名规范与截图默认保存路径。",
         );
-        ui.add_space(12.0);
 
+        theme::section_kicker(ui, "启动与交互");
         theme::card_frame().show(ui, |ui| {
             setting_switch_row(
                 ui,
@@ -442,9 +439,7 @@ impl SettingsApp {
                 "登录 Windows 后在系统托盘静默常驻，快捷键与截图宿主随时就绪",
                 &mut self.draft.auto_start,
             );
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Select,
@@ -452,50 +447,62 @@ impl SettingsApp {
                 "捕获实时系统指针形状（含手型、工字光标等）",
                 &mut self.draft.capture_cursor,
             );
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
-                "截图/贴图完成播放提示音",
+                "截图 / 贴图完成播放提示音",
                 "在复制、保存或贴图完成时播放轻量系统反馈音",
                 &mut self.draft.play_capture_sound,
             );
         });
 
-        ui.add_space(12.0);
-
+        ui.add_space(16.0);
+        theme::section_kicker(ui, "存储与命名");
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::fluent_glyph(
+                theme::icon_badge(
+                    ui,
                     icon_glyph(IconKind::Folder),
-                    16.5,
                     theme::TEXT_SECONDARY,
-                ));
-                ui.add_space(4.0);
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(theme::semibold("默认保存目录", 13.0, theme::TEXT_PRIMARY));
+                    ui.label(theme::medium("默认保存目录", 13.5, theme::TEXT_PRIMARY));
                     ui.label(
                         RichText::new("Ctrl+S 另存为与录屏文件的默认初始路径")
-                            .size(11.5)
+                            .size(12.0)
                             .color(theme::TEXT_MUTED),
                     );
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
+                let picker_w = if self.on_pick_folder.is_some() {
+                    92.0
+                } else {
+                    0.0
+                };
+                let input_w = (ui.available_width() - picker_w - 24.0).max(160.0);
                 fluent_text_input(
                     ui,
                     "settings_save_dir",
                     &mut self.draft.save_dir,
-                    390.0,
+                    input_w,
                     "",
                     false,
                     true,
                 );
                 if let Some(picker) = &self.on_pick_folder {
-                    if theme::styled_button(ui, "浏览...", ButtonTone::Secondary, true).clicked()
+                    if theme::styled_button_sized(
+                        ui,
+                        "浏览...",
+                        ButtonTone::Secondary,
+                        true,
+                        Some(84.0),
+                    )
+                    .clicked()
                     {
                         if let Some(chosen) = picker(&self.draft.save_dir) {
                             self.draft.save_dir = chosen;
@@ -503,67 +510,176 @@ impl SettingsApp {
                     }
                 }
             });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(theme::semibold("文件命名模板", 13.0, theme::TEXT_PRIMARY));
+
+            theme::hairline_divider(ui);
+
+            ui.label(theme::medium("文件命名模板", 13.5, theme::TEXT_PRIMARY));
+            ui.add_space(2.0);
             ui.label(
                 RichText::new(
                     "支持占位符：{yyyyMMdd} 日期 · {HHmmss} 时间 · {w} 宽 · {h} 高 · {kind} 类型",
                 )
-                .size(11.5)
+                .size(12.0)
                 .color(theme::TEXT_MUTED),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            let tpl_w = (ui.available_width() - 24.0).max(160.0);
             fluent_text_input(
                 ui,
                 "settings_filename_tpl",
                 &mut self.draft.filename_template,
-                450.0,
+                tpl_w,
                 "FlashPin_{yyyyMMdd}_{HHmmss}_{w}x{h}",
                 false,
                 true,
             );
+            ui.add_space(6.0);
+            let preview_raw = if self.draft.filename_template.trim().is_empty() {
+                "FlashPin_{yyyyMMdd}_{HHmmss}_{w}x{h}"
+            } else {
+                self.draft.filename_template.trim()
+            };
+            let preview = preview_raw
+                .replace("{yyyyMMdd}", "20261211")
+                .replace("{HHmmss}", "110530")
+                .replace("{w}", "1920")
+                .replace("{h}", "1080")
+                .replace("{kind}", "snip");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("预览：").size(11.5).color(theme::TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("{preview}.png"))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        });
+
+        theme::section_kicker(ui, "默认自定义水印");
+        theme::card_frame().show(ui, |ui| {
+            ui.label(theme::medium("默认水印文案", 13.5, theme::TEXT_PRIMARY));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "截图或贴图开启水印时默认使用；支持 {date} 日期 · {time} 时间 · {datetime}",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+            let wm_w = (ui.available_width() - 24.0).max(160.0);
+            fluent_text_input(
+                ui,
+                "settings_wm_text",
+                &mut self.draft.watermark_text,
+                wm_w,
+                "FlashPin · {date}",
+                false,
+                true,
+            );
+            theme::hairline_divider(ui);
+
+            ui.horizontal(|ui| {
+                theme::icon_badge(
+                    ui,
+                    icon_glyph(IconKind::Watermark),
+                    theme::TEXT_SECONDARY,
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::medium("水印排版位置", 13.5, theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("支持全图斜向平铺防泄露或固定角标/居中展示")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for mode in annotator::WatermarkMode::ALL.into_iter().rev() {
+                        let active =
+                            annotator::WatermarkMode::from_str_lossy(&self.draft.watermark_mode)
+                                == mode;
+                        if theme::segmented_chip(ui, mode.label(), active, true).clicked() {
+                            self.draft.watermark_mode = mode.as_str().to_string();
+                        }
+                    }
+                });
+            });
+            theme::hairline_divider_inset(ui, 38.0);
+
+            ui.horizontal(|ui| {
+                theme::icon_badge(
+                    ui,
+                    icon_glyph(IconKind::Sliders),
+                    theme::TEXT_SECONDARY,
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::medium("默认水印透明度", 13.5, theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("数值越低越柔和，不遮挡截图主体内容")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (op, lbl) in [(55u8, "浓 55%"), (32u8, "中 32%"), (22u8, "淡 22%")] {
+                        let active = self.draft.watermark_opacity.abs_diff(op) <= 4;
+                        if theme::segmented_chip(ui, lbl, active, true).clicked() {
+                            self.draft.watermark_opacity = op;
+                        }
+                    }
+                });
+            });
         });
     }
 
     fn draw_ocr_translate_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::semibold("OCR 与 AI 翻译", 18.0, theme::TEXT_PRIMARY));
-        ui.label(
-            RichText::new("内置 PP-OCRv6 离线高精度引擎，可按需接入 OpenAI 兼容文本翻译服务。")
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+        page_header(
+            ui,
+            "OCR 与 AI 翻译",
+            "内置 PP-OCRv6 离线高精度识别引擎，可按需接入 OpenAI 兼容文本翻译服务。",
         );
-        ui.add_space(12.0);
 
+        theme::section_kicker(ui, "本地识别引擎");
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::fluent_glyph(
+                theme::icon_badge(
+                    ui,
                     icon_glyph(IconKind::Ocr),
-                    17.0,
-                    theme::ACCENT,
-                ));
-                ui.add_space(4.0);
+                    theme::TEXT_SECONDARY,
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
+                let text_w = (ui.available_width() - 120.0).max(180.0);
                 ui.vertical(|ui| {
-                    ui.set_width(340.0);
-                    ui.label(theme::semibold(
+                    ui.set_width(text_w);
+                    ui.label(theme::medium(
                         "识别引擎：PP-OCRv6 离线高精度",
-                        13.0,
+                        13.5,
                         theme::TEXT_PRIMARY,
                     ));
-                    ui.label(
-                        RichText::new("本地 ONNX 模型离线识别，无需联网且自动适配中英混排与表格")
-                            .size(11.5)
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "本地 ONNX 模型离线识别，无需联网且自动适配中英混排与表格",
+                            )
+                            .size(12.0)
                             .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     theme::status_pill(ui, "已启用", theme::SUCCESS, theme::SUCCESS_SOFT);
                 });
             });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
@@ -571,7 +687,7 @@ impl SettingsApp {
                 "提前加载 ONNX 推理会话实现毫秒级出字（约多占 180 MB 内存）",
                 &mut self.draft.resident_ocr,
             );
-            ui.add_space(6.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sliders,
@@ -579,63 +695,79 @@ impl SettingsApp {
                 "使用 1280px 检测分辨率并启用批量识别；关闭则启用 1600px 超精细检测",
                 &mut self.draft.ocr_fast_mode,
             );
-            ui.add_space(6.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
                 "启用 DirectML GPU 加速 (PP-OCRv6)",
-                "保持相同 PP-OCRv6 精度并优先调用显卡加速；驱动或运行库不支持时自动回退 CPU",
+                "保持相同 PP-OCRv6 精度并优先调用显卡加速；驱动不支持时自动回退 CPU",
                 &mut self.draft.ocr_use_gpu,
             );
         });
 
-        ui.add_space(12.0);
-
+        ui.add_space(16.0);
+        theme::section_kicker(ui, "AI 文本翻译");
         theme::card_frame().show(ui, |ui| {
+            let tr_configured = !self.draft.translate_api_url.trim().is_empty()
+                && !self.draft.translate_api_key.trim().is_empty();
             ui.horizontal(|ui| {
-                ui.label(theme::fluent_glyph(
+                theme::icon_badge(
+                    ui,
                     icon_glyph(IconKind::Translate),
-                    17.0,
-                    theme::ACCENT,
-                ));
-                ui.add_space(4.0);
+                    theme::TEXT_SECONDARY,
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
+                let text_w = (ui.available_width() - 120.0).max(180.0);
                 ui.vertical(|ui| {
-                    ui.label(theme::semibold(
-                        "AI 文本翻译（OpenAI 兼容接口）",
-                        13.0,
+                    ui.set_width(text_w);
+                    ui.label(theme::medium(
+                        "OpenAI 兼容文本翻译接口",
+                        13.5,
                         theme::TEXT_PRIMARY,
                     ));
-                    ui.label(
-                        RichText::new(
-                            "配置后可在截图工具栏「译」按钮 (Y)、OCR 浮条与贴图悬停条直接翻译",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "配置后可在截图工具栏「译」按钮 (Y)、OCR 浮条与贴图悬停条直接翻译",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
                         )
-                        .size(11.5)
-                        .color(theme::TEXT_MUTED),
+                        .wrap(),
                     );
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if tr_configured {
+                        theme::status_pill(ui, "已配置", theme::SUCCESS, theme::SUCCESS_SOFT);
+                    } else {
+                        theme::status_pill(ui, "待配置", theme::TEXT_MUTED, theme::SURFACE_SUBTLE);
+                    }
+                });
             });
+            theme::hairline_divider(ui);
+
+            top_field_label(ui, "接口 URL");
+            let url_w = (ui.available_width() - 24.0).max(160.0);
+            fluent_text_input(
+                ui,
+                "settings_tr_url",
+                &mut self.draft.translate_api_url,
+                url_w,
+                "https://api.openai.com/v1/chat/completions",
+                false,
+                true,
+            );
             ui.add_space(10.0);
 
+            top_field_label(ui, "API Key");
             ui.horizontal(|ui| {
-                left_field_label(ui, 78.0, "接口 URL");
-                fluent_text_input(
-                    ui,
-                    "settings_tr_url",
-                    &mut self.draft.translate_api_url,
-                    408.0,
-                    "https://api.openai.com/v1/chat/completions",
-                    false,
-                    true,
-                );
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                left_field_label(ui, 78.0, "API Key");
+                let w = (ui.available_width() - 62.0 - 24.0).max(120.0);
                 fluent_text_input(
                     ui,
                     "settings_tr_key",
                     &mut self.draft.translate_api_key,
-                    344.0,
+                    w,
                     "sk-...",
                     !self.show_api_key,
                     self.show_api_key,
@@ -652,31 +784,40 @@ impl SettingsApp {
                     self.show_api_key = !self.show_api_key;
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+
             ui.horizontal(|ui| {
-                left_field_label(ui, 78.0, "模型名称");
-                fluent_text_input(
-                    ui,
-                    "settings_tr_model",
-                    &mut self.draft.translate_model,
-                    152.0,
-                    "gpt-4o-mini",
-                    false,
-                    true,
-                );
-                ui.add_space(10.0);
-                left_field_label(ui, 64.0, "目标语言");
-                fluent_text_input(
-                    ui,
-                    "settings_tr_lang",
-                    &mut self.draft.translate_target_lang,
-                    148.0,
-                    "简体中文",
-                    false,
-                    true,
-                );
+                let col_w = ((ui.available_width() - 12.0) * 0.5).max(120.0);
+                let field_w = (col_w - 24.0).max(96.0);
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    top_field_label(ui, "模型名称");
+                    fluent_text_input(
+                        ui,
+                        "settings_tr_model",
+                        &mut self.draft.translate_model,
+                        field_w,
+                        "gpt-4o-mini",
+                        false,
+                        true,
+                    );
+                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    top_field_label(ui, "目标语言");
+                    fluent_text_input(
+                        ui,
+                        "settings_tr_lang",
+                        &mut self.draft.translate_target_lang,
+                        field_w,
+                        "简体中文",
+                        false,
+                        true,
+                    );
+                });
             });
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
@@ -684,9 +825,8 @@ impl SettingsApp {
                 "对支持思考链的兼容模型尝试关闭深度思考以降低首字延迟（不支持时自动回退）",
                 &mut self.draft.translate_fast_mode,
             );
-            ui.add_space(10.0);
+            theme::hairline_divider(ui);
             ui.horizontal(|ui| {
-                ui.add_space(86.0);
                 let can_test = !self.test_tr_running && self.on_test_translate.is_some();
                 let test_lbl = if self.test_tr_running {
                     "测试中..."
@@ -727,40 +867,45 @@ impl SettingsApp {
                 }
             });
             if let Some(err_msg) = &self.test_tr_err {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(86.0);
-                    egui::Frame::NONE
-                        .fill(theme::DANGER_SOFT)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_max_width(408.0);
-                            ui.colored_label(theme::DANGER, err_msg);
-                        });
-                });
+                ui.add_space(8.0);
+                let err_w = (ui.available_width() - 24.0).max(180.0);
+                egui::Frame::NONE
+                    .fill(theme::DANGER_SOFT)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(err_w);
+                        ui.colored_label(theme::DANGER, err_msg);
+                    });
             }
         });
     }
 
     fn draw_recording_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::semibold("区域录屏偏好", 18.0, theme::TEXT_PRIMARY));
-        ui.label(
-            RichText::new("选择默认输出封装格式（GIF 动图或硬件加速 H.264 MP4）及鼠标点击效果。")
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+        page_header(
+            ui,
+            "区域录屏偏好",
+            "选择默认输出封装格式（GIF 动图或硬件加速 H.264 MP4）及鼠标点击效果。",
         );
-        ui.add_space(12.0);
 
+        theme::section_kicker(ui, "输出封装与指针效果");
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::fluent_glyph(
+                theme::icon_badge(
+                    ui,
                     icon_glyph(IconKind::Video),
-                    17.0,
                     theme::TEXT_SECONDARY,
-                ));
-                ui.add_space(4.0);
-                ui.label(theme::semibold("默认输出格式", 13.0, theme::TEXT_PRIMARY));
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::medium("默认输出格式", 13.5, theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("支持轻量化 GIF 动图与高压缩比 H.264 MP4 视频")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (val, lbl) in [("mp4", "MP4 视频 (H.264)"), ("gif", "GIF 动图")] {
@@ -772,9 +917,7 @@ impl SettingsApp {
                     }
                 });
             });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
@@ -783,87 +926,119 @@ impl SettingsApp {
                 &mut self.draft.record_highlight_clicks,
             );
         });
+
+        theme::section_kicker(ui, "音频录制（MP4 专属）");
+        theme::card_frame().show(ui, |ui| {
+            setting_switch_row(
+                ui,
+                IconKind::Audio,
+                "录制系统声音（WASAPI 内录）",
+                "同步录下电脑扬声器或耳机播放的声音，自动以 AAC 封装到 MP4",
+                &mut self.draft.record_system_audio,
+            );
+            theme::hairline_divider_inset(ui, 38.0);
+            setting_switch_row(
+                ui,
+                IconKind::Mic,
+                "录制麦克风声音",
+                "同步录下默认麦克风输入并与系统声音实时混音",
+                &mut self.draft.record_microphone,
+            );
+        });
     }
 
     fn draw_about_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(theme::semibold("关于与更新", 18.0, theme::TEXT_PRIMARY));
-        ui.label(
-            RichText::new("查看 闪贴 (FlashPin) 版本信息、配置更新源并执行轻量化在线热更新。")
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+        page_header(
+            ui,
+            "关于与更新",
+            "查看 闪贴 (FlashPin) 版本信息、配置更新源并执行轻量化在线热更新。",
         );
-        ui.add_space(12.0);
 
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(tex) = &self.brand_tex {
-                    ui.add(egui::Image::new((tex.id(), Vec2::splat(52.0))));
-                    ui.add_space(10.0);
+                    ui.add(egui::Image::new((tex.id(), Vec2::splat(64.0))));
+                    ui.add_space(14.0);
                 }
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::semibold("闪贴 FlashPin", 16.5, theme::TEXT_PRIMARY));
+                        ui.label(theme::semibold("闪贴 FlashPin", 20.0, theme::TEXT_PRIMARY));
                         theme::status_pill(
                             ui,
                             concat!("v", env!("CARGO_PKG_VERSION")),
-                            theme::ACCENT,
-                            theme::ACCENT_SOFT,
+                            theme::TEXT_SECONDARY,
+                            theme::SURFACE_SUBTLE,
                         );
                     });
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("极速无闪截图 · 置顶贴图 · 离线 PP-OCRv6 · AI 原位译文覆盖 · GIF/MP4 录屏")
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                        RichText::new(
+                            "Rust 构建的高性能 Windows 原生截图、无闪贴图、离线识字与 AI 翻译工具",
+                        )
+                        .size(12.5)
+                        .color(theme::TEXT_SECONDARY),
                     );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        for tag in [
+                            "PP-OCRv6",
+                            "DirectML GPU",
+                            "AI 翻译",
+                            "无闪贴图",
+                            "自动打码",
+                        ] {
+                            theme::status_pill(
+                                ui,
+                                tag,
+                                theme::TEXT_SECONDARY,
+                                theme::SURFACE_SUBTLE,
+                            );
+                        }
+                    });
                 });
             });
         });
 
-        ui.add_space(12.0);
-
+        ui.add_space(16.0);
+        theme::section_kicker(ui, "在线增量热更新");
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::fluent_glyph(
+                theme::icon_badge(
+                    ui,
                     icon_glyph(IconKind::Info),
-                    16.5,
-                    theme::ACCENT,
-                ));
-                ui.add_space(4.0);
+                    theme::TEXT_SECONDARY,
+                    theme::SURFACE_SUBTLE,
+                );
+                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(theme::semibold(
+                    ui.label(theme::medium(
                         "增量热更新（仅下载 ~4-5 MB 主程序）",
-                        13.0,
+                        13.5,
                         theme::TEXT_PRIMARY,
                     ));
                     ui.label(
                         RichText::new(
                             "热更新会校验 SHA-256 签名并自动保留全部配置、历史与本地 OCR 模型",
                         )
-                        .size(11.5)
+                        .size(12.0)
                         .color(theme::TEXT_MUTED),
                     );
                 });
             });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("更新清单 URL (latest.json)")
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(4.0);
+            theme::hairline_divider(ui);
+            top_field_label(ui, "更新清单 URL (latest.json)");
+            let url_w = (ui.available_width() - 24.0).max(160.0);
             fluent_text_input(
                 ui,
                 "settings_update_url",
                 &mut self.draft.update_manifest_url,
-                468.0,
+                url_w,
                 "https://github.com/DDSSY/flashpin/releases/latest/download/latest.json",
                 false,
                 true,
             );
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+            theme::hairline_divider_inset(ui, 38.0);
             setting_switch_row(
                 ui,
                 IconKind::Sparkles,
@@ -871,7 +1046,7 @@ impl SettingsApp {
                 "仅在填写更新清单地址后生效；发现新版本时仅提示桌面通知，不自动重启",
                 &mut self.draft.auto_check_update,
             );
-            ui.add_space(10.0);
+            theme::hairline_divider(ui);
             ui.horizontal(|ui| {
                 let busy = self.update_check_running || self.update_apply_running;
                 if let Some(checker) = &self.on_check_update {
@@ -885,7 +1060,7 @@ impl SettingsApp {
                         label,
                         ButtonTone::Primary,
                         !busy,
-                        Some(108.0),
+                        Some(112.0),
                     )
                     .clicked()
                     {
@@ -911,45 +1086,45 @@ impl SettingsApp {
                     }
                 }
                 if self.update_check_running || self.update_apply_running {
+                    ui.add_space(6.0);
                     ui.spinner();
                 }
             });
 
             if let Some(info) = self.update_info.clone() {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
+                theme::hairline_divider(ui);
                 if info.has_update {
                     ui.horizontal(|ui| {
                         ui.label(theme::semibold(
                             format!("发现新版本 v{}", info.latest_version),
-                            13.5,
+                            14.0,
                             theme::ACCENT,
                         ));
                         if !info.pub_date.trim().is_empty() {
                             ui.label(
                                 RichText::new(format!("· {}", info.pub_date.trim()))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(theme::TEXT_MUTED),
                             );
                         }
                     });
                     if !info.notes.trim().is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         egui::Frame::NONE
                             .fill(theme::SURFACE_SUBTLE)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.label(
                                     RichText::new(info.notes.trim())
-                                        .size(12.0)
+                                        .size(12.5)
                                         .color(theme::TEXT_PRIMARY),
                                 );
                             });
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     if let Some(applier) = &self.on_apply_update {
                         let btn_text = if self.update_apply_running {
                             "正在下载校验并替换..."
@@ -961,7 +1136,7 @@ impl SettingsApp {
                             btn_text,
                             ButtonTone::Primary,
                             !self.update_apply_running,
-                            Some(156.0),
+                            Some(164.0),
                         )
                         .clicked()
                         {
@@ -995,14 +1170,21 @@ impl SettingsApp {
 
             if let Some(ok_msg) = &self.update_ok {
                 ui.add_space(6.0);
-                ui.label(RichText::new(ok_msg).size(12.0).color(theme::SUCCESS));
+                ui.label(RichText::new(ok_msg).size(12.5).color(theme::SUCCESS));
             }
             if let Some(err_msg) = &self.update_err {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err_msg).size(12.0).color(theme::DANGER));
+                ui.label(RichText::new(err_msg).size(12.5).color(theme::DANGER));
             }
         });
     }
+}
+
+fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(theme::semibold(title, 22.0, theme::TEXT_PRIMARY));
+    ui.add_space(3.0);
+    ui.label(RichText::new(subtitle).size(12.5).color(theme::TEXT_MUTED));
+    ui.add_space(16.0);
 }
 
 fn setting_switch_row(
@@ -1013,16 +1195,20 @@ fn setting_switch_row(
     value: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        ui.label(theme::fluent_glyph(
+        theme::icon_badge(
+            ui,
             icon_glyph(icon),
-            16.5,
             theme::TEXT_SECONDARY,
-        ));
-        ui.add_space(4.0);
+            theme::SURFACE_SUBTLE,
+        );
+        ui.add_space(6.0);
+        let text_w = (ui.available_width() - 52.0).max(160.0);
         ui.vertical(|ui| {
-            ui.set_width(390.0);
-            ui.label(theme::semibold(title, 13.0, theme::TEXT_PRIMARY));
-            ui.label(RichText::new(desc).size(11.5).color(theme::TEXT_MUTED));
+            ui.set_width(text_w);
+            ui.add(egui::Label::new(theme::medium(title, 13.5, theme::TEXT_PRIMARY)).wrap());
+            ui.add(
+                egui::Label::new(RichText::new(desc).size(12.0).color(theme::TEXT_MUTED)).wrap(),
+            );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             theme::toggle_switch(ui, value);
@@ -1158,14 +1344,9 @@ impl SettingsApp {
     }
 }
 
-fn left_field_label(ui: &mut egui::Ui, width: f32, text: &str) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 32.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.label(RichText::new(text).color(theme::TEXT_SECONDARY));
-        },
-    );
+fn top_field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(theme::medium(text, 12.0, theme::TEXT_SECONDARY));
+    ui.add_space(5.0);
 }
 
 fn fluent_text_input(
@@ -1222,25 +1403,25 @@ impl eframe::App for SettingsApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE_CARD)
-                    .inner_margin(Margin::symmetric(20, 12)),
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(Margin::symmetric(28, 12)),
             )
             .show(ui, |ui| {
                 theme::draw_seam_top(ui);
                 ui.horizontal(|ui| {
                     if let Some(msg) = &self.status_ok {
-                        ui.label(RichText::new(msg).size(12.5).color(theme::SUCCESS));
+                        theme::status_pill(ui, msg, theme::SUCCESS, theme::SUCCESS_SOFT);
                     } else if let Some(err) = &self.status_err {
-                        ui.label(RichText::new(err).size(12.5).color(theme::DANGER));
+                        theme::status_pill(ui, err, theme::DANGER, theme::DANGER_SOFT);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if theme::styled_button_sized(
                             ui,
-                            "保存并立即生效",
+                            "保存设置",
                             ButtonTone::Primary,
                             true,
-                            Some(126.0),
+                            Some(110.0),
                         )
                         .clicked()
                         {
@@ -1274,25 +1455,29 @@ impl eframe::App for SettingsApp {
         egui::Panel::left("settings_nav")
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(204.0)
+            .exact_size(220.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::BG_CANVAS)
-                    .inner_margin(Margin::symmetric(14, 18)),
+                    .fill(theme::BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(14, 20)),
             )
             .show(ui, |ui| {
                 theme::draw_seam_right(ui);
                 ui.horizontal(|ui| {
-                    ui.label(theme::fluent_glyph('\u{E8C6}', 18.0, theme::ACCENT));
-                    ui.label(theme::semibold("闪贴 FlashPin", 15.0, theme::TEXT_PRIMARY));
-                    theme::status_pill(
-                        ui,
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                        theme::ACCENT,
-                        theme::ACCENT_SOFT,
-                    );
+                    if let Some(tex) = &self.brand_tex {
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(34.0))));
+                        ui.add_space(8.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(theme::semibold("闪贴", 15.5, theme::TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(concat!("FlashPin v", env!("CARGO_PKG_VERSION")))
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                 });
-                ui.add_space(16.0);
+                ui.add_space(20.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 self.draw_nav_item(ui, SettingsTab::Hotkeys, IconKind::Keyboard, "快捷键");
                 self.draw_nav_item(ui, SettingsTab::General, IconKind::Sliders, "常规与保存");
@@ -1304,13 +1489,30 @@ impl eframe::App for SettingsApp {
                 );
                 self.draw_nav_item(ui, SettingsTab::Recording, IconKind::Video, "区域录屏");
                 self.draw_nav_item(ui, SettingsTab::About, IconKind::Info, "关于与更新");
+
+                let bottom_pad = (ui.available_height() - 62.0).max(16.0);
+                ui.add_space(bottom_pad);
+                theme::hairline_divider(ui);
+                if self.draft.ocr_use_gpu {
+                    theme::status_dot_row(ui, "推理加速", "DirectML", theme::ACCENT);
+                } else {
+                    theme::status_dot_row(ui, "推理加速", "CPU", theme::TEXT_MUTED);
+                }
+                ui.add_space(4.0);
+                let tr_ok = !self.draft.translate_api_url.trim().is_empty()
+                    && !self.draft.translate_api_key.trim().is_empty();
+                if tr_ok {
+                    theme::status_dot_row(ui, "AI 翻译", "已就绪", theme::SUCCESS);
+                } else {
+                    theme::status_dot_row(ui, "AI 翻译", "未配置", theme::TEXT_MUTED);
+                }
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_CANVAS)
-                    .inner_margin(Margin::symmetric(24, 20)),
+                    .inner_margin(Margin::symmetric(34, 22)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {

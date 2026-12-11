@@ -1,10 +1,15 @@
 pub mod beautify;
 pub mod render;
+pub mod watermark;
 
 use capture::Rect;
 
 pub use beautify::{beautify_image, BeautifyOptions, BeautifyPreset, WindowFrameStyle};
 pub use render::{apply_rounded_corners, render_annotations, render_pixel_effects_only};
+pub use watermark::{
+    apply_watermark, expand_watermark_tokens, expand_watermark_tokens_now, WatermarkMode,
+    WatermarkOptions,
+};
 
 /// Chaikin's corner-cutting polyline smoothing (preserving exact start & end points)
 /// so freehand/highlighter mouse strokes look fluid.
@@ -45,6 +50,7 @@ pub enum AnnotationTool {
     Mosaic,
     Blur,
     Spotlight,
+    Loupe,
     Text,
     StepNumber,
     Eraser,
@@ -63,6 +69,7 @@ impl AnnotationTool {
             Self::Mosaic => "马赛克",
             Self::Blur => "高斯模糊",
             Self::Spotlight => "聚光灯",
+            Self::Loupe => "放大镜",
             Self::Text => "文字",
             Self::StepNumber => "序号",
             Self::Eraser => "橡皮擦",
@@ -79,6 +86,9 @@ pub enum AnnotationHandle {
     RectBottomRight,
     ArrowStart,
     ArrowEnd,
+    LoupeSource,
+    LoupeTarget,
+    LoupeRadius,
 }
 
 /// RGBA color representation used for vector/step/text annotations.
@@ -139,6 +149,12 @@ pub enum AnnotationShape {
     Spotlight {
         rect: Rect,
         dim_alpha: u8,
+    },
+    Loupe {
+        source: (f32, f32),
+        target: (f32, f32),
+        radius: f32,
+        zoom: f32,
     },
     Text {
         pos: (f32, f32),
@@ -236,6 +252,21 @@ impl AnnotationItem {
                 center.0 + radius,
                 center.1 + radius,
             ),
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                zoom,
+            } => {
+                let r = radius.clamp(32.0, 180.0);
+                let sr = (r / zoom.clamp(1.5, 5.0)).clamp(10.0, r * 0.7);
+                (
+                    (target.0 - r).min(source.0 - sr),
+                    (target.1 - r).min(source.1 - sr),
+                    (target.0 + r).max(source.0 + sr),
+                    (target.1 + r).max(source.1 + sr),
+                )
+            }
         }
     }
 
@@ -309,6 +340,20 @@ impl AnnotationItem {
                 let dy = pt.1 - center.1;
                 (dx * dx + dy * dy).sqrt() <= *radius + tol
             }
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                zoom,
+            } => {
+                let r = radius.clamp(32.0, 180.0);
+                let sr = (r / zoom.clamp(1.5, 5.0)).clamp(10.0, r * 0.7);
+                let dt = ((pt.0 - target.0).powi(2) + (pt.1 - target.1).powi(2)).sqrt();
+                let ds = ((pt.0 - source.0).powi(2) + (pt.1 - source.1).powi(2)).sqrt();
+                dt <= r + tol
+                    || ds <= sr + tol
+                    || dist_to_segment(pt, *source, *target) <= tol + 4.0
+            }
         }
     }
 
@@ -345,6 +390,12 @@ impl AnnotationItem {
                 center.0 += dx;
                 center.1 += dy;
             }
+            AnnotationShape::Loupe { source, target, .. } => {
+                source.0 += dx;
+                source.1 += dy;
+                target.0 += dx;
+                target.1 += dy;
+            }
         }
     }
 
@@ -376,6 +427,19 @@ impl AnnotationItem {
             AnnotationShape::Arrow { start, end } => vec![
                 (AnnotationHandle::ArrowStart, *start),
                 (AnnotationHandle::ArrowEnd, *end),
+            ],
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                ..
+            } => vec![
+                (AnnotationHandle::LoupeSource, *source),
+                (AnnotationHandle::LoupeTarget, *target),
+                (
+                    AnnotationHandle::LoupeRadius,
+                    (target.0 + radius.clamp(32.0, 180.0), target.1),
+                ),
             ],
             _ => Vec::new(),
         }
@@ -429,6 +493,20 @@ impl AnnotationItem {
             AnnotationShape::Arrow { start, end } => match handle {
                 AnnotationHandle::ArrowStart => *start = pt,
                 AnnotationHandle::ArrowEnd => *end = pt,
+                _ => {}
+            },
+            AnnotationShape::Loupe {
+                source,
+                target,
+                radius,
+                ..
+            } => match handle {
+                AnnotationHandle::LoupeSource => *source = pt,
+                AnnotationHandle::LoupeTarget => *target = pt,
+                AnnotationHandle::LoupeRadius => {
+                    let d = ((pt.0 - target.0).powi(2) + (pt.1 - target.1).powi(2)).sqrt();
+                    *radius = d.clamp(32.0, 180.0);
+                }
                 _ => {}
             },
             _ => {}
@@ -622,12 +700,14 @@ impl AnnotationStack {
             .find_map(|(idx, item)| item.hit_test(pt, tolerance).then_some(idx))
     }
 
-    /// Returns `true` if any active annotation alters background pixels (`Mosaic` or `Blur`).
+    /// Returns `true` if any active annotation alters background pixels (`Mosaic`, `Blur`, or `Loupe`).
     pub fn has_pixel_effects(&self) -> bool {
         self.items.iter().any(|item| {
             matches!(
                 item.shape,
-                AnnotationShape::Mosaic { .. } | AnnotationShape::Blur { .. }
+                AnnotationShape::Mosaic { .. }
+                    | AnnotationShape::Blur { .. }
+                    | AnnotationShape::Loupe { .. }
             )
         })
     }
@@ -1090,5 +1170,57 @@ mod tests {
         let rounded = apply_rounded_corners(&base, 12);
         assert_eq!(rounded.bgra[3], 0);
         assert_eq!(rounded.bgra[(20 * 40 + 20) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn loupe_magnifies_source_pixels_into_target_lens_and_supports_handles() {
+        let mut base = CapturedImage::new_filled(160, 160, [220, 220, 220, 255]).unwrap();
+        // Paint a solid crimson patch around source (32, 32)
+        for y in 26..38usize {
+            for x in 26..38usize {
+                let idx = (y * 160 + x) * 4;
+                base.bgra[idx] = 20;
+                base.bgra[idx + 1] = 20;
+                base.bgra[idx + 2] = 230;
+                base.bgra[idx + 3] = 255;
+            }
+        }
+
+        let mut stack = AnnotationStack::new();
+        stack.push(AnnotationItem::new(
+            RgbaColor::PALETTE[4],
+            3.0,
+            AnnotationShape::Loupe {
+                source: (32.0, 32.0),
+                target: (108.0, 108.0),
+                radius: 40.0,
+                zoom: 2.5,
+            },
+        ));
+        assert!(stack.has_pixel_effects());
+
+        let out = render_annotations(&base, stack.items());
+        // Center of target lens (108, 108) must now show the magnified crimson patch.
+        let center_idx = (108 * 160 + 108) * 4;
+        assert!(out.bgra[center_idx + 2] > 200);
+        assert!(out.bgra[center_idx] < 40);
+
+        assert!(stack.hit_test((108.0, 108.0), 4.0).is_some());
+        assert_eq!(
+            stack.items()[0].hit_test_handle((148.0, 108.0), 6.0),
+            Some(AnnotationHandle::LoupeRadius)
+        );
+        stack.snapshot_before_drag();
+        assert!(stack.apply_handle_live(0, AnnotationHandle::LoupeRadius, (164.0, 108.0)));
+        assert!(matches!(
+            stack.items()[0].shape,
+            AnnotationShape::Loupe { radius, .. } if (radius - 56.0).abs() < 0.5
+        ));
+        assert!(stack.translate_live(0, 4.0, -4.0));
+        assert!(matches!(
+            stack.items()[0].shape,
+            AnnotationShape::Loupe { source, target, .. }
+                if (source.0 - 36.0).abs() < 0.1 && (target.1 - 104.0).abs() < 0.1
+        ));
     }
 }

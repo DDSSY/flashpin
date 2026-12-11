@@ -478,7 +478,7 @@ impl HistoryApp {
         let stage_h = (avail_h * 0.56).clamp(210.0, 380.0);
         let stage_w = ui.available_width().max(260.0);
         let (stage_rect, stage_resp) =
-            ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::click());
+            ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::click_and_drag());
 
         let painter = ui.painter();
         painter.rect_filled(stage_rect, CornerRadius::same(10), theme::SURFACE_CARD);
@@ -523,7 +523,45 @@ impl HistoryApp {
                 theme::TEXT_MUTED,
             );
         }
-        if stage_resp.on_hover_text("点击直接贴图到桌面").clicked() {
+        if stage_resp.hovered() && entry.image_path.is_file() {
+            let hint_galley = painter.layout_no_wrap(
+                "按住拖出到微信 / 浏览器 · 点击贴图".to_string(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            let pill_sz = hint_galley.size() + Vec2::new(14.0, 6.0);
+            let pill_rect = EguiRect::from_min_size(
+                Pos2::new(
+                    stage_rect.right() - pill_sz.x - 10.0,
+                    stage_rect.bottom() - pill_sz.y - 10.0,
+                ),
+                pill_sz,
+            );
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+            );
+            painter.galley(
+                pill_rect.min + Vec2::new(7.0, 3.0),
+                hint_galley,
+                Color32::WHITE,
+            );
+        }
+        if stage_resp.drag_started_by(egui::PointerButton::Primary) {
+            match crate::drag_drop::start_file_drag(&entry.image_path) {
+                Ok(true) => {
+                    self.status_msg = Some(("已拖出图片到外部应用".into(), false));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.status_msg = Some((format!("拖出失败: {e}"), true));
+                }
+            }
+        } else if stage_resp
+            .on_hover_text("按住拖出到微信/钉钉/浏览器，或点击直接贴图")
+            .clicked()
+        {
             match (self.callbacks.on_pin_image)(&entry.image_path, &entry.ocr_text) {
                 Ok(()) => self.status_msg = Some(("已弹出桌面贴图".into(), false)),
                 Err(e) => self.status_msg = Some((format!("贴图失败: {e}"), true)),
@@ -547,6 +585,33 @@ impl HistoryApp {
                 match (self.callbacks.on_copy_image)(&entry.image_path) {
                     Ok(()) => self.status_msg = Some(("已复制图片到剪贴板".into(), false)),
                     Err(e) => self.status_msg = Some((format!("复制失败: {e}"), true)),
+                }
+            }
+            let drag_pill = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!(
+                            "{}  拖出发送",
+                            crate::icons::icon_glyph(IconKind::DragOut)
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                    )
+                    .fill(theme::SURFACE_CONTROL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .sense(Sense::drag()),
+                )
+                .on_hover_text("按住并拖向微信、钉钉、浏览器或桌面文件夹直接发送原图");
+            if drag_pill.drag_started_by(egui::PointerButton::Primary) {
+                match crate::drag_drop::start_file_drag(&entry.image_path) {
+                    Ok(true) => {
+                        self.status_msg = Some(("已拖出图片到外部应用".into(), false));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.status_msg = Some((format!("拖出失败: {e}"), true));
+                    }
                 }
             }
             if action_pill_button(ui, IconKind::Pin, "贴图到桌面", false, true).clicked() {

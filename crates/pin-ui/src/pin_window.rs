@@ -8,8 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use annotator::{
-    beautify_image, render_annotations, render_pixel_effects_only, AnnotationHandle,
-    AnnotationItem, AnnotationShape, AnnotationStack, AnnotationTool, BeautifyOptions, RgbaColor,
+    apply_watermark, beautify_image, render_annotations, render_pixel_effects_only,
+    AnnotationHandle, AnnotationItem, AnnotationShape, AnnotationStack, AnnotationTool,
+    BeautifyOptions, RgbaColor, WatermarkOptions,
 };
 use anyhow::anyhow;
 use capture::{CapturedImage, Rect};
@@ -89,6 +90,7 @@ pub struct PinWindowOptions {
     pub ready_event_name: Option<String>,
     pub initial_note_text: Option<String>,
     pub initial_group: u8,
+    pub default_watermark: WatermarkOptions,
     pub on_render_note_image: Option<RenderNoteFn>,
 }
 
@@ -123,6 +125,7 @@ struct PinDraft {
     tool: AnnotationTool,
     color: RgbaColor,
     stroke_px: f32,
+    loupe_zoom: f32,
     filled: bool,
     dashed: bool,
     shadow: bool,
@@ -176,6 +179,25 @@ impl PinDraft {
                 AnnotationShape::Spotlight {
                     rect: r,
                     dim_alpha: 140,
+                }
+            }
+            AnnotationTool::Loupe => {
+                let dx = end_pt.0 - self.start_img.0;
+                let dy = end_pt.1 - self.start_img.1;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let target = if dist < 20.0 { self.start_img } else { end_pt };
+                let radius = if self.stroke_px <= 3.0 {
+                    56.0
+                } else if self.stroke_px <= 5.5 {
+                    74.0
+                } else {
+                    96.0
+                };
+                AnnotationShape::Loupe {
+                    source: self.start_img,
+                    target,
+                    radius,
+                    zoom: self.loupe_zoom,
                 }
             }
             AnnotationTool::Arrow => {
@@ -433,6 +455,7 @@ pub struct PinInstance {
     active_tool: AnnotationTool,
     active_color: RgbaColor,
     stroke_px: f32,
+    loupe_zoom: f32,
     filled_shapes: bool,
     dashed_shapes: bool,
     shadow_shapes: bool,
@@ -453,6 +476,7 @@ pub struct PinInstance {
 
     pending_auto_redact: bool,
     beautify_opts: BeautifyOptions,
+    watermark_opts: WatermarkOptions,
     raw_before_beautify: Option<Arc<CapturedImage>>,
     compare_mode: bool,
     pre_compare_opacity: f32,
@@ -661,6 +685,7 @@ impl PinInstance {
             active_tool: AnnotationTool::Rectangle,
             active_color: RgbaColor::PALETTE[0],
             stroke_px: 3.0,
+            loupe_zoom: 2.5,
             filled_shapes: false,
             dashed_shapes: false,
             shadow_shapes: false,
@@ -678,6 +703,7 @@ impl PinInstance {
             prev_shift_down: false,
             pending_auto_redact: false,
             beautify_opts: BeautifyOptions::default(),
+            watermark_opts: opts.default_watermark,
             raw_before_beautify: None,
             compare_mode: false,
             pre_compare_opacity: 1.0,
@@ -958,10 +984,9 @@ impl PinInstance {
         }
     }
 
-    fn toggle_beautify(&mut self, ctx: &egui::Context) {
+    fn apply_surface_effects(&mut self, ctx: &egui::Context, toast: &str) {
         self.view.collapsed = false;
-        if self.beautify_opts.enabled {
-            self.beautify_opts.enabled = false;
+        if !self.beautify_opts.enabled && !self.watermark_opts.enabled {
             if let Some(raw) = self.raw_before_beautify.take() {
                 self.view.base_width = raw.width.max(1);
                 self.view.base_height = raw.height.max(1);
@@ -971,20 +996,50 @@ impl PinInstance {
                 self.reset_ocr_and_translate_state();
                 self.sync_window_size(ctx);
             }
-            self.show_toast("已还原原始贴图");
-        } else {
-            self.beautify_opts.enabled = true;
-            self.raw_before_beautify = Some(Arc::clone(&self.image));
-            let next = beautify_image(&self.image, &self.beautify_opts);
-            self.view.base_width = next.width.max(1);
-            self.view.base_height = next.height.max(1);
-            self.image = Arc::new(next);
-            self.texture = None;
-            self.effect_preview = None;
-            self.reset_ocr_and_translate_state();
-            self.sync_window_size(ctx);
-            self.show_toast("已套用美化渐变卡片（再次点击可还原）");
+            self.show_toast(toast);
+            return;
         }
+        let base = self
+            .raw_before_beautify
+            .get_or_insert_with(|| Arc::clone(&self.image))
+            .as_ref()
+            .clone();
+        let mut next = if self.beautify_opts.enabled {
+            beautify_image(&base, &self.beautify_opts)
+        } else {
+            base
+        };
+        if self.watermark_opts.enabled {
+            next = apply_watermark(&next, &self.watermark_opts);
+        }
+        self.view.base_width = next.width.max(1);
+        self.view.base_height = next.height.max(1);
+        self.image = Arc::new(next);
+        self.texture = None;
+        self.effect_preview = None;
+        self.reset_ocr_and_translate_state();
+        self.sync_window_size(ctx);
+        self.show_toast(toast);
+    }
+
+    fn toggle_beautify(&mut self, ctx: &egui::Context) {
+        self.beautify_opts.enabled = !self.beautify_opts.enabled;
+        let msg = if self.beautify_opts.enabled {
+            "已套用美化渐变卡片（再次点击可还原）"
+        } else {
+            "已取消美化套壳"
+        };
+        self.apply_surface_effects(ctx, msg);
+    }
+
+    fn toggle_watermark(&mut self, ctx: &egui::Context) {
+        self.watermark_opts.enabled = !self.watermark_opts.enabled;
+        let msg = if self.watermark_opts.enabled {
+            "已添加自定义文字水印（再次点击可还原）"
+        } else {
+            "已移除文字水印"
+        };
+        self.apply_surface_effects(ctx, msg);
     }
 
     fn toggle_compare_mode(&mut self, ctx: &egui::Context) {
@@ -1355,6 +1410,7 @@ impl PinInstance {
         self.image = Arc::new(next);
         self.raw_before_beautify = None;
         self.beautify_opts.enabled = false;
+        self.watermark_opts.enabled = false;
         self.texture = None;
         self.effect_preview = None;
         self.reset_ocr_and_translate_state();
@@ -2034,6 +2090,7 @@ impl PinInstance {
                             tool: self.active_tool,
                             color: self.active_color,
                             stroke_px: self.stroke_px,
+                            loupe_zoom: self.loupe_zoom,
                             filled: self.filled_shapes,
                             dashed: self.dashed_shapes,
                             shadow: self.shadow_shapes,
@@ -2071,7 +2128,9 @@ impl PinInstance {
             let draft_has_fx = draft_item.as_ref().is_some_and(|it| {
                 matches!(
                     it.shape,
-                    AnnotationShape::Mosaic { .. } | AnnotationShape::Blur { .. }
+                    AnnotationShape::Mosaic { .. }
+                        | AnnotationShape::Blur { .. }
+                        | AnnotationShape::Loupe { .. }
                 )
             });
             if self.annotations.has_pixel_effects() || draft_has_fx {
@@ -2243,6 +2302,7 @@ impl PinInstance {
                                 AnnotationTool::Mosaic,
                                 AnnotationTool::Blur,
                                 AnnotationTool::Spotlight,
+                                AnnotationTool::Loupe,
                                 AnnotationTool::Text,
                                 AnnotationTool::StepNumber,
                                 AnnotationTool::Eraser,
@@ -2308,6 +2368,22 @@ impl PinInstance {
                             if theme::segmented_chip(ui, "阴影", self.shadow_shapes, true).clicked()
                             {
                                 self.shadow_shapes = !self.shadow_shapes;
+                            }
+                            if self.active_tool == AnnotationTool::Loupe {
+                                for z in [2.0_f32, 2.5, 3.0, 4.0] {
+                                    let active = (self.loupe_zoom - z).abs() < 0.1;
+                                    let lbl = if (z - 2.5).abs() < 0.05 {
+                                        "2.5x".to_string()
+                                    } else {
+                                        format!("{}x", z as u32)
+                                    };
+                                    if theme::segmented_chip(ui, &lbl, active, true)
+                                        .on_hover_text("放大镜倍率")
+                                        .clicked()
+                                    {
+                                        self.loupe_zoom = z;
+                                    }
+                                }
                             }
                             if self.active_tool == AnnotationTool::Text {
                                 for sz in [14.0_f32, 20.0, 28.0, 36.0] {
@@ -2542,6 +2618,15 @@ impl PinInstance {
                     }
                     ctx.set_cursor_icon(CursorIcon::Text);
                 }
+            } else if ctrl_down {
+                self.selected_span = SelectedOcrSpan::default();
+                let exp = self.export_image();
+                match crate::drag_drop::start_image_drag(exp.as_ref(), "pin") {
+                    Ok(true) => self.show_toast("已拖出贴图到外部应用"),
+                    Ok(false) => {}
+                    Err(e) => self.show_toast(format!("拖出失败: {e}")),
+                }
+                self.drag_move = None;
             } else {
                 self.selected_span = SelectedOcrSpan::default();
                 if !self.begin_magnetic_drag() {
@@ -2626,6 +2711,7 @@ impl PinInstance {
             StrokeKind::Inside,
         );
 
+        let mut hover_drag_req = false;
         let mut hover_copy_req = false;
         let mut hover_ocr_req = false;
         let mut hover_translate_req = false;
@@ -2738,11 +2824,11 @@ impl PinInstance {
             && !self.editing_note
             && !self.view.collapsed
             && !self.menu_open.load(Ordering::Acquire)
-            && viewport_rect.width() >= 252.0
+            && viewport_rect.width() >= 284.0
             && viewport_rect.height() >= 48.0
             && pointer_in_win
         {
-            let bar_pos = Pos2::new(viewport_rect.right() - 256.0, viewport_rect.top() + 8.0);
+            let bar_pos = Pos2::new(viewport_rect.right() - 288.0, viewport_rect.top() + 8.0);
             egui::Area::new(egui::Id::unique(("pin_hover_bar", self.pin_id)))
                 .fixed_pos(bar_pos)
                 .order(egui::Order::Foreground)
@@ -2750,6 +2836,24 @@ impl PinInstance {
                     theme::floating_bar_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
+                            let drag_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(crate::icons::icon_glyph(IconKind::DragOut))
+                                            .family(egui::FontFamily::Name("icons".into()))
+                                            .size(15.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::splat(28.0))
+                                    .sense(Sense::drag()),
+                                )
+                                .on_hover_text("按住拖出图片到微信/钉钉/浏览器 (或 Ctrl+拖动贴图)");
+                            if drag_btn.drag_started_by(egui::PointerButton::Primary) {
+                                hover_drag_req = true;
+                            }
                             if tool_icon_button(ui, IconKind::Copy, false, true, "复制 (Ctrl+C)")
                                 .clicked()
                             {
@@ -2882,6 +2986,7 @@ impl PinInstance {
         let mut toggle_boxes_req = false;
         let mut auto_redact_req = false;
         let mut toggle_beautify_req = false;
+        let mut toggle_watermark_req = false;
         let mut toggle_compare_req = false;
         let mut opacity_preset_req: Option<f32> = None;
         let mut scale_preset_req: Option<f32> = None;
@@ -2925,6 +3030,7 @@ impl PinInstance {
                 crop_mode: self.crop_mode,
                 color_pick_mode: self.color_pick_mode,
                 beautify_enabled: self.beautify_opts.enabled,
+                watermark_enabled: self.watermark_opts.enabled,
                 compare_mode: self.compare_mode,
                 always_on_top: self.view.always_on_top,
                 collapsed: self.view.collapsed,
@@ -2971,6 +3077,7 @@ impl PinInstance {
                     PinMenuAction::FlipH => flip_h_req = true,
                     PinMenuAction::FlipV => flip_v_req = true,
                     PinMenuAction::ToggleBeautify => toggle_beautify_req = true,
+                    PinMenuAction::ToggleWatermark => toggle_watermark_req = true,
                     PinMenuAction::ResetView => reset_req = true,
                     PinMenuAction::ToggleTopmost => toggle_top_req = true,
                     PinMenuAction::ToggleCollapse => collapse_req = true,
@@ -2986,6 +3093,15 @@ impl PinInstance {
             }
         }
 
+        if hover_drag_req {
+            let exp = self.export_image();
+            match crate::drag_drop::start_image_drag(exp.as_ref(), "pin") {
+                Ok(true) => self.show_toast("已拖出贴图到外部应用"),
+                Ok(false) => {}
+                Err(e) => self.show_toast(format!("拖出失败: {e}")),
+            }
+            self.drag_move = None;
+        }
         if copy_img_req {
             self.copy_image_action();
         } else if let Some(txt) = copy_all_txt_req {
@@ -3042,6 +3158,8 @@ impl PinInstance {
             self.trigger_auto_redact_auto(&ctx);
         } else if toggle_beautify_req {
             self.toggle_beautify(&ctx);
+        } else if toggle_watermark_req {
+            self.toggle_watermark(&ctx);
         } else if let Some(scale) = scale_preset_req {
             self.view.collapsed = false;
             self.view.scale = scale.clamp(0.2, 8.0);

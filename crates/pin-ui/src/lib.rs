@@ -1,3 +1,4 @@
+pub mod drag_drop;
 pub mod history_ui;
 pub mod icons;
 pub mod inline_translate;
@@ -14,6 +15,7 @@ pub mod theme;
 use capture::Rect;
 use ocr::OcrLine;
 
+pub use annotator::{WatermarkMode, WatermarkOptions};
 pub use eframe::egui::Context as EguiContext;
 pub use history_ui::{run_history_window, HistoryCallbacks, HistoryEntryView};
 pub use overlay::{

@@ -269,7 +269,7 @@ $baseDownloadUrl = "https://github.com/$RepoSlug/releases/download/v$Version"
 $manifestObj = [ordered]@{
     version            = $Version
     pub_date           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    notes              = "闪贴 (FlashPin) v$Version：增强敏感信息自动打码（支持 +86/0086 国际手机号、国内座机与表单字段上下文配对），并修复贴图美化后 OCR 坐标缓存未刷新问题。"
+    notes              = "闪贴 (FlashPin) v$Version：全新 Obsidian Glass 图标与极简浅色 UI、紧凑分组截图工具栏、跨应用原生拖拽发送、局部放大镜与动态文字水印、MP4 录屏同步录制系统声音与麦克风。"
     app_zip_url        = "$baseDownloadUrl/flashpin-v$Version-win64-app-only.zip"
     app_zip_sha256     = $appZipHash
     mirror_app_zip_url = "https://ghfast.top/$baseDownloadUrl/flashpin-v$Version-win64-app-only.zip"
@@ -298,3 +298,19 @@ Write-Host "Release artifacts ($artifactsDir):"
 Get-ChildItem -Path $artifactsDir -File | Sort-Object Name | ForEach-Object {
     "{0,-45} {1,10:N0} bytes" -f $_.Name, $_.Length
 }
+
+# Notify Windows Explorer to flush cached .exe icon associations (harmless on CI runners)
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShellIconRefresh {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+    [ShellIconRefresh]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (Get-Command ie4uinit.exe -ErrorAction SilentlyContinue) {
+        Start-Process -FilePath "ie4uinit.exe" -ArgumentList "-show" -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
+    }
+} catch {}

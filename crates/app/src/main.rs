@@ -1312,6 +1312,7 @@ fn run_snip(
         last_rect: app_cfg
             .last_snip_rect
             .map(|[x, y, w, h]| Rect::new(x, y, w, h)),
+        default_watermark: app_cfg.default_watermark(),
         on_translate_text: Some(make_translate_cb()),
         on_translate_stream: Some(make_translate_stream_cb()),
     })?;
@@ -1696,6 +1697,8 @@ fn run_record_command(
         initial_fps: fps,
         include_cursor: app_cfg.capture_cursor,
         highlight_clicks: app_cfg.record_highlight_clicks,
+        record_system_audio: app_cfg.record_system_audio,
+        record_microphone: app_cfg.record_microphone,
         on_pick_save_path: (!no_clipboard).then(|| {
             Arc::new(|default_p: &Path| dialogs::pick_save_gif_path(default_p)) as PickSavePathFn
         }),
@@ -1882,6 +1885,7 @@ fn run_pin(
     }
 
     let mut cb = make_pin_host_callbacks(models_dir.clone(), lang.clone(), no_clipboard);
+    let app_cfg = AppConfig::load();
     cb.ocr_engine = Some(Arc::new(LazyOcrEngine::new(engine_kind, models_dir, lang)));
     run_pin_window(PinWindowOptions {
         image,
@@ -1898,6 +1902,7 @@ fn run_pin(
         ready_event_name: ready_event,
         initial_note_text: None,
         initial_group: 1,
+        default_watermark: app_cfg.default_watermark(),
         on_render_note_image: cb.on_render_note_image,
     })
 }

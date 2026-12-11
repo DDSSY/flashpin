@@ -87,6 +87,11 @@ pub enum IconKind {
     Shield,
     Beautify,
     Compare,
+    DragOut,
+    Loupe,
+    Watermark,
+    Audio,
+    Mic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,6 +153,11 @@ pub fn icon_glyph(icon: IconKind) -> char {
         IconKind::Shield => '\u{EA18}',
         IconKind::Beautify => '\u{E790}',
         IconKind::Compare => '\u{E8B3}',
+        IconKind::DragOut => '\u{E72D}',
+        IconKind::Loupe => '\u{E71E}',
+        IconKind::Watermark => '\u{E8F3}',
+        IconKind::Audio => '\u{E767}',
+        IconKind::Mic => '\u{E720}',
     }
 }
 
@@ -536,6 +546,15 @@ mod tests {
             IconKind::Sparkles,
             IconKind::Spotlight,
             IconKind::RoundedCorner,
+            IconKind::Info,
+            IconKind::Shield,
+            IconKind::Beautify,
+            IconKind::Compare,
+            IconKind::DragOut,
+            IconKind::Loupe,
+            IconKind::Watermark,
+            IconKind::Audio,
+            IconKind::Mic,
         ];
         for k in all {
             assert!((icon_glyph(k) as u32) >= 0xE700);

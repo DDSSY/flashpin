@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use capture::{
     capture_rect, composite_system_cursor, draw_click_ripple, draw_keystroke_hud,
-    enumerate_monitors, start_monitor_stream, CaptureBackend, GifRecorder, Mp4Recorder, Point,
-    Rect, WgcStreamSession,
+    enumerate_monitors, start_monitor_stream, AudioCaptureConfig, AudioMixerCapture,
+    CaptureBackend, GifRecorder, Mp4AudioOptions, Mp4Recorder, Point, Rect, WgcStreamSession,
+    AUDIO_SAMPLE_RATE,
 };
 use eframe::egui;
 use egui::{CornerRadius, Key, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
@@ -66,6 +67,8 @@ pub struct RecordWindowOptions {
     pub initial_fps: u16,
     pub include_cursor: bool,
     pub highlight_clicks: bool,
+    pub record_system_audio: bool,
+    pub record_microphone: bool,
     pub on_pick_save_path: Option<PickSavePathFn>,
     pub on_pick_mp4_path: Option<PickSavePathFn>,
 }
@@ -227,6 +230,9 @@ struct RecordWindowApp {
     fps_target: Arc<AtomicU16>,
     highlight_clicks_flag: Arc<AtomicBool>,
     show_keystrokes_flag: Arc<AtomicBool>,
+    system_audio_flag: Arc<AtomicBool>,
+    microphone_flag: Arc<AtomicBool>,
+    audio_stream_opened: bool,
     worker: Option<JoinHandle<()>>,
     _border_guard: RecordBorderGuard,
     on_pick_save_path: Option<PickSavePathFn>,
@@ -238,7 +244,11 @@ struct RecordWindowApp {
 
 /// Launches the compact always-on-top GIF/MP4 screen recording controller outside `capture_rect`.
 pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordFinishAction> {
-    let win_w = 548.0_f32;
+    let win_w = if options.format == RecordFormat::Mp4 {
+        656.0_f32
+    } else {
+        548.0_f32
+    };
     let win_h = 52.0_f32;
     let desk = options.desktop_rect;
     let r = options.capture_rect;
@@ -253,6 +263,10 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
     let fps_target = Arc::new(AtomicU16::new(options.initial_fps.clamp(5, 30)));
     let highlight_clicks_flag = Arc::new(AtomicBool::new(options.highlight_clicks));
     let show_keystrokes_flag = Arc::new(AtomicBool::new(false));
+    let system_audio_flag = Arc::new(AtomicBool::new(options.record_system_audio));
+    let microphone_flag = Arc::new(AtomicBool::new(options.record_microphone));
+    let audio_stream_opened = options.format == RecordFormat::Mp4
+        && (options.record_system_audio || options.record_microphone);
     let border_guard = RecordBorderGuard::spawn(r);
 
     let save_path = match options.format {
@@ -279,6 +293,9 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
         options.include_cursor,
         Arc::clone(&highlight_clicks_flag),
         Arc::clone(&show_keystrokes_flag),
+        Arc::clone(&system_audio_flag),
+        Arc::clone(&microphone_flag),
+        audio_stream_opened,
         Arc::clone(&shared),
         Arc::clone(&stop_flag),
         Arc::clone(&paused_flag),
@@ -314,6 +331,9 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
         fps_target,
         highlight_clicks_flag,
         show_keystrokes_flag,
+        system_audio_flag,
+        microphone_flag,
+        audio_stream_opened,
         worker,
         border_guard,
         options.on_pick_save_path,
@@ -353,6 +373,9 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
                 fps_target,
                 highlight_clicks_flag,
                 show_keystrokes_flag,
+                system_audio_flag,
+                microphone_flag,
+                audio_stream_opened,
                 worker,
                 border_guard,
                 on_pick_save_path,
@@ -373,6 +396,9 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
                 fps_target,
                 highlight_clicks_flag,
                 show_keystrokes_flag,
+                system_audio_flag,
+                microphone_flag,
+                audio_stream_opened,
                 worker: Some(worker),
                 _border_guard: border_guard,
                 on_pick_save_path,
@@ -446,6 +472,9 @@ fn spawn_record_worker(
     include_cursor: bool,
     highlight_clicks: Arc<AtomicBool>,
     show_keystrokes: Arc<AtomicBool>,
+    system_audio: Arc<AtomicBool>,
+    microphone: Arc<AtomicBool>,
+    open_audio_stream: bool,
     shared: Arc<Mutex<SharedRecordState>>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
@@ -453,6 +482,25 @@ fn spawn_record_worker(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let init_fps = fps_target.load(Ordering::Acquire).clamp(5, 30);
+        let audio_capture = if format == RecordFormat::Mp4 && open_audio_stream {
+            let cap = AudioMixerCapture::start(
+                AudioCaptureConfig {
+                    system_audio: system_audio.load(Ordering::Acquire),
+                    microphone: microphone.load(Ordering::Acquire),
+                },
+                Arc::clone(&paused_flag),
+                Arc::clone(&system_audio),
+                Arc::clone(&microphone),
+            );
+            let msg = cap.status_message();
+            if let Ok(mut g) = shared.lock() {
+                g.status = format!("正在录制 MP4 (H.264) · {msg}");
+            }
+            Some(cap)
+        } else {
+            None
+        };
+
         let mut rec = match format {
             RecordFormat::Gif => match GifRecorder::new(&save_path, 960) {
                 Ok(g) => RecorderSink::Gif(g),
@@ -464,12 +512,14 @@ fn spawn_record_worker(
                 }
             },
             RecordFormat::Mp4 => {
-                match Mp4Recorder::create(
+                let aopts = audio_capture.as_ref().map(|_| Mp4AudioOptions::default());
+                match Mp4Recorder::create_with_audio(
                     &save_path,
                     rect.width as u32,
                     rect.height as u32,
                     init_fps,
                     1920,
+                    aopts,
                 ) {
                     Ok(m) => RecorderSink::Mp4(m),
                     Err(e) => {
@@ -491,6 +541,7 @@ fn spawn_record_worker(
             });
 
         let mut active_ms = 0_u64;
+        let mut pushed_audio_samples = 0_u64;
         let mut prev_lbutton = false;
         let mut prev_rbutton = false;
         let mut ripples: Vec<(Instant, Point, bool)> = Vec::new();
@@ -561,6 +612,18 @@ fn spawn_record_worker(
                         .is_ok()
                     {
                         active_ms += frame_ms;
+                        if let (RecorderSink::Mp4(mp4), Some(ac)) = (&mut rec, &audio_capture) {
+                            if mp4.has_audio_stream() {
+                                let target_samples = (active_ms * AUDIO_SAMPLE_RATE as u64) / 1000;
+                                let need = target_samples.saturating_sub(pushed_audio_samples);
+                                if need > 0 {
+                                    let pcm = ac.take_mixed_pcm_i16(need as usize);
+                                    if mp4.push_audio_pcm(&pcm).is_ok() {
+                                        pushed_audio_samples += need;
+                                    }
+                                }
+                            }
+                        }
                         if let Ok(mut g) = shared.lock() {
                             g.frames = rec.frame_count();
                             g.elapsed_ms = active_ms;
@@ -665,7 +728,12 @@ impl eframe::App for RecordWindowApp {
         if !self.positioned {
             self.positioned = true;
             let ppp = ctx.pixels_per_point().max(1.0);
-            let phys_w = (548.0 * ppp).round() as i32;
+            let logical_w = if self.format == RecordFormat::Mp4 {
+                656.0
+            } else {
+                548.0
+            };
+            let phys_w = (logical_w * ppp).round() as i32;
             let phys_h = (52.0 * ppp).round() as i32;
             let (px, py) = compute_rec_pos(self.capture_rect, self.desktop_rect, phys_w, phys_h);
             if let Some(hwnd) = self.hwnd {
@@ -733,6 +801,7 @@ impl eframe::App for RecordWindowApp {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 let mut switch_fmt_req = None;
+                let mut restart_for_audio = false;
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -854,6 +923,31 @@ impl eframe::App for RecordWindowApp {
                         self.show_keystrokes_flag.store(!key_hud, Ordering::Release);
                     }
 
+                    if self.format == RecordFormat::Mp4 {
+                        let sys_on = self.system_audio_flag.load(Ordering::Acquire);
+                        let mic_on = self.microphone_flag.load(Ordering::Acquire);
+                        if theme::segmented_chip(ui, "系统音", sys_on, true)
+                            .on_hover_text("录制系统播放的声音 (WASAPI 内录)")
+                            .clicked()
+                        {
+                            let next = !sys_on;
+                            self.system_audio_flag.store(next, Ordering::Release);
+                            if next && !self.audio_stream_opened {
+                                restart_for_audio = true;
+                            }
+                        }
+                        if theme::segmented_chip(ui, "麦克风", mic_on, true)
+                            .on_hover_text("录制默认麦克风输入")
+                            .clicked()
+                        {
+                            let next = !mic_on;
+                            self.microphone_flag.store(next, Ordering::Release);
+                            if next && !self.audio_stream_opened {
+                                restart_for_audio = true;
+                            }
+                        }
+                    }
+
                     // 右侧主操作组：取消 / 暂停继续 / 完成保存
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -906,6 +1000,10 @@ impl eframe::App for RecordWindowApp {
                     });
                 });
 
+                if restart_for_audio && switch_fmt_req.is_none() {
+                    switch_fmt_req = Some(RecordFormat::Mp4);
+                }
+
                 if let Some(next_fmt) = switch_fmt_req {
                     self.stop_flag.store(true, Ordering::Release);
                     if let Some(worker) = self.worker.take() {
@@ -917,6 +1015,10 @@ impl eframe::App for RecordWindowApp {
                         RecordFormat::Gif => self.save_path.with_extension("gif"),
                         RecordFormat::Mp4 => self.save_path.with_extension("mp4"),
                     };
+                    self.audio_stream_opened = next_fmt == RecordFormat::Mp4
+                        && (self.system_audio_flag.load(Ordering::Acquire)
+                            || self.microphone_flag.load(Ordering::Acquire));
+                    self.positioned = false;
                     self.stop_flag = Arc::new(AtomicBool::new(false));
                     if let Ok(mut g) = self.shared.lock() {
                         g.frames = 0;
@@ -925,7 +1027,13 @@ impl eframe::App for RecordWindowApp {
                         g.error = None;
                         g.status = match next_fmt {
                             RecordFormat::Gif => "已切换为 GIF 录屏...".to_string(),
-                            RecordFormat::Mp4 => "已切换为 MP4 (H.264) 录屏...".to_string(),
+                            RecordFormat::Mp4 => {
+                                if self.audio_stream_opened {
+                                    "已切换/开启 MP4 音视频录制...".to_string()
+                                } else {
+                                    "已切换为 MP4 (H.264) 录屏...".to_string()
+                                }
+                            }
                         };
                     }
                     self.worker = Some(spawn_record_worker(
@@ -935,6 +1043,9 @@ impl eframe::App for RecordWindowApp {
                         self.include_cursor,
                         Arc::clone(&self.highlight_clicks_flag),
                         Arc::clone(&self.show_keystrokes_flag),
+                        Arc::clone(&self.system_audio_flag),
+                        Arc::clone(&self.microphone_flag),
+                        self.audio_stream_opened,
                         Arc::clone(&self.shared),
                         Arc::clone(&self.stop_flag),
                         Arc::clone(&self.paused_flag),

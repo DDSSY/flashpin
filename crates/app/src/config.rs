@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use input_hook::Modifiers;
-use pin_ui::SettingsDraft;
+use pin_ui::{SettingsDraft, WatermarkMode, WatermarkOptions};
 use serde::{Deserialize, Serialize};
 use windows::core::w;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, SYSTEMTIME};
@@ -44,6 +44,18 @@ fn default_translate_target_lang() -> String {
 
 fn default_filename_template() -> String {
     "FlashPin_{yyyyMMdd}_{HHmmss}_{w}x{h}".to_string()
+}
+
+fn default_watermark_text() -> String {
+    "FlashPin · {date}".to_string()
+}
+
+fn default_watermark_mode() -> String {
+    "tile".to_string()
+}
+
+fn default_watermark_opacity() -> u8 {
+    22
 }
 
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
@@ -94,6 +106,16 @@ pub(crate) struct AppConfig {
     pub filename_template: String,
     #[serde(default)]
     pub play_capture_sound: bool,
+    #[serde(default)]
+    pub record_system_audio: bool,
+    #[serde(default)]
+    pub record_microphone: bool,
+    #[serde(default = "default_watermark_text")]
+    pub watermark_text: String,
+    #[serde(default = "default_watermark_mode")]
+    pub watermark_mode: String,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: u8,
     #[serde(default = "default_update_manifest_url")]
     pub update_manifest_url: String,
     #[serde(default = "default_true")]
@@ -125,6 +147,11 @@ impl Default for AppConfig {
             translate_fast_mode: true,
             filename_template: default_filename_template(),
             play_capture_sound: false,
+            record_system_audio: false,
+            record_microphone: false,
+            watermark_text: default_watermark_text(),
+            watermark_mode: default_watermark_mode(),
+            watermark_opacity: default_watermark_opacity(),
             update_manifest_url: default_update_manifest_url(),
             auto_check_update: true,
         }
@@ -226,8 +253,27 @@ impl AppConfig {
             translate_fast_mode: self.translate_fast_mode,
             filename_template: self.filename_template.clone(),
             play_capture_sound: self.play_capture_sound,
+            record_system_audio: self.record_system_audio,
+            record_microphone: self.record_microphone,
+            watermark_text: self.watermark_text.clone(),
+            watermark_mode: self.watermark_mode.clone(),
+            watermark_opacity: self.watermark_opacity,
             update_manifest_url: self.update_manifest_url.clone(),
             auto_check_update: self.auto_check_update,
+        }
+    }
+
+    pub fn default_watermark(&self) -> WatermarkOptions {
+        WatermarkOptions {
+            enabled: false,
+            text: if self.watermark_text.trim().is_empty() {
+                default_watermark_text()
+            } else {
+                self.watermark_text.clone()
+            },
+            mode: WatermarkMode::from_str_lossy(&self.watermark_mode),
+            opacity: self.watermark_opacity.clamp(5, 100),
+            ..WatermarkOptions::default()
         }
     }
 
@@ -290,6 +336,17 @@ impl AppConfig {
                 draft.filename_template.trim().to_string()
             },
             play_capture_sound: draft.play_capture_sound,
+            record_system_audio: draft.record_system_audio,
+            record_microphone: draft.record_microphone,
+            watermark_text: if draft.watermark_text.trim().is_empty() {
+                default_watermark_text()
+            } else {
+                draft.watermark_text.trim().to_string()
+            },
+            watermark_mode: WatermarkMode::from_str_lossy(&draft.watermark_mode)
+                .as_str()
+                .to_string(),
+            watermark_opacity: draft.watermark_opacity.clamp(5, 100),
             update_manifest_url: if draft.update_manifest_url.trim().is_empty() {
                 default_update_manifest_url()
             } else {
@@ -517,6 +574,11 @@ mod tests {
             translate_fast_mode: false,
             filename_template: default_filename_template(),
             play_capture_sound: false,
+            record_system_audio: true,
+            record_microphone: true,
+            watermark_text: "内部资料 · {date}".to_string(),
+            watermark_mode: "bottom_right".to_string(),
+            watermark_opacity: 35,
             update_manifest_url: "https://example.com/latest.json".to_string(),
             auto_check_update: true,
         };

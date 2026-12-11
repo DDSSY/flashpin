@@ -5,12 +5,15 @@ use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
 use windows::core::PCWSTR;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+    IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
 };
 
 use crate::{CaptureError, CapturedImage, Result};
@@ -20,10 +23,32 @@ fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
+/// AAC audio configuration for `Mp4Recorder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mp4AudioOptions {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate_bps: u32,
+}
+
+impl Default for Mp4AudioOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: 128_000,
+        }
+    }
+}
+
 /// Hardware/software H.264 MP4 encoder backed by Windows Media Foundation `IMFSinkWriter`.
 pub struct Mp4Recorder {
     sink_writer: IMFSinkWriter,
     stream_index: u32,
+    audio_stream_index: Option<u32>,
+    audio_sample_rate: u32,
+    audio_channels: u16,
+    audio_samples_written: u64,
     width: u32,
     height: u32,
     fps: u16,
@@ -40,6 +65,18 @@ impl Mp4Recorder {
         src_height: u32,
         fps: u16,
         max_width: u32,
+    ) -> Result<Self> {
+        Self::create_with_audio(output_path, src_width, src_height, fps, max_width, None)
+    }
+
+    /// Creates an MP4 sink writer with an optional 16-bit PCM -> AAC audio stream.
+    pub fn create_with_audio(
+        output_path: impl Into<PathBuf>,
+        src_width: u32,
+        src_height: u32,
+        fps: u16,
+        max_width: u32,
+        audio: Option<Mp4AudioOptions>,
     ) -> Result<Self> {
         let output_path = output_path.into();
         if let Some(parent) = output_path.parent() {
@@ -63,18 +100,35 @@ impl Mp4Recorder {
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
         }
 
-        let init_res = unsafe { Self::init_writer(&output_path, width, height, fps) };
+        let init_res = unsafe {
+            match Self::init_writer(&output_path, width, height, fps, audio) {
+                Ok(ok) => Ok(ok),
+                Err(_) if audio.is_some() => {
+                    // Graceful fallback to video-only MP4 if AAC MFT is unavailable on host OS.
+                    let _ = std::fs::remove_file(&output_path);
+                    Self::init_writer(&output_path, width, height, fps, None)
+                }
+                Err(e) => Err(e),
+            }
+        };
         match init_res {
-            Ok((sink_writer, stream_index)) => Ok(Self {
-                sink_writer,
-                stream_index,
-                width,
-                height,
-                fps,
-                frames: 0,
-                output_path,
-                mf_started: true,
-            }),
+            Ok((sink_writer, stream_index, audio_stream_index)) => {
+                let aopts = audio.unwrap_or_default();
+                Ok(Self {
+                    sink_writer,
+                    stream_index,
+                    audio_stream_index,
+                    audio_sample_rate: aopts.sample_rate,
+                    audio_channels: aopts.channels,
+                    audio_samples_written: 0,
+                    width,
+                    height,
+                    fps,
+                    frames: 0,
+                    output_path,
+                    mf_started: true,
+                })
+            }
             Err(e) => {
                 unsafe {
                     let _ = MFShutdown();
@@ -89,7 +143,8 @@ impl Mp4Recorder {
         width: u32,
         height: u32,
         fps: u16,
-    ) -> Result<(IMFSinkWriter, u32)> {
+        audio: Option<Mp4AudioOptions>,
+    ) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         if let Some(ref a) = attrs {
@@ -129,8 +184,47 @@ impl Mp4Recorder {
         in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
 
         sink_writer.SetInputMediaType(stream_index, &in_type, None)?;
+
+        let audio_stream_index = if let Some(aopts) = audio {
+            let channels = aopts.channels.max(1) as u32;
+            let block_align = channels * 2;
+            let pcm_avg_bytes = aopts.sample_rate.saturating_mul(block_align);
+
+            let audio_out: IMFMediaType = MFCreateMediaType()?;
+            audio_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            audio_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            audio_out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            audio_out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aopts.sample_rate)?;
+            audio_out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+            audio_out.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                (aopts.bitrate_bps / 8).max(8_000),
+            )?;
+            audio_out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+
+            let aidx = sink_writer.AddStream(&audio_out)?;
+
+            let audio_in: IMFMediaType = MFCreateMediaType()?;
+            audio_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            audio_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            audio_in.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            audio_in.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, aopts.sample_rate)?;
+            audio_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+            audio_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+            audio_in.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, pcm_avg_bytes)?;
+
+            sink_writer.SetInputMediaType(aidx, &audio_in, None)?;
+            Some(aidx)
+        } else {
+            None
+        };
+
         sink_writer.BeginWriting()?;
-        Ok((sink_writer, stream_index))
+        Ok((sink_writer, stream_index, audio_stream_index))
+    }
+
+    pub fn has_audio_stream(&self) -> bool {
+        self.audio_stream_index.is_some()
     }
 
     pub fn frame_count(&self) -> usize {
@@ -182,6 +276,46 @@ impl Mp4Recorder {
         }
 
         self.frames += 1;
+        Ok(())
+    }
+
+    /// Writes interleaved 16-bit little-endian PCM stereo audio frames into the AAC stream.
+    pub fn push_audio_pcm(&mut self, pcm_bytes: &[u8]) -> Result<()> {
+        let Some(audio_idx) = self.audio_stream_index else {
+            return Ok(());
+        };
+        let block_align = (self.audio_channels.max(1) as usize) * 2;
+        let frames = pcm_bytes.len() / block_align;
+        if frames == 0 {
+            return Ok(());
+        }
+        let byte_len = frames * block_align;
+        let sr = self.audio_sample_rate.max(1) as u64;
+        let sample_time_100ns = ((self.audio_samples_written * 10_000_000) / sr) as i64;
+        let dur_100ns = (((frames as u64) * 10_000_000) / sr).max(1) as i64;
+
+        unsafe {
+            let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)?;
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            buffer.Lock(&mut data_ptr, None, None)?;
+            if data_ptr.is_null() {
+                let _ = buffer.Unlock();
+                return Err(CaptureError::Other(
+                    "audio IMFMediaBuffer::Lock returned null".into(),
+                ));
+            }
+            std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), data_ptr, byte_len);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(byte_len as u32)?;
+
+            let sample: IMFSample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(sample_time_100ns)?;
+            sample.SetSampleDuration(dur_100ns)?;
+            self.sink_writer.WriteSample(audio_idx, &sample)?;
+        }
+
+        self.audio_samples_written += frames as u64;
         Ok(())
     }
 
@@ -255,6 +389,50 @@ mod tests {
         assert!(
             bytes.windows(4).any(|w| w == b"ftyp"),
             "expected ISO BMFF ftyp box in MP4 output"
+        );
+        let _ = std::fs::remove_file(&temp);
+    }
+
+    #[test]
+    fn encodes_h264_mp4_with_aac_audio_stream() {
+        let temp = std::env::temp_dir().join("pixpin_test_h264_aac_rec.mp4");
+        let _ = std::fs::remove_file(&temp);
+
+        let aopts = Mp4AudioOptions::default();
+        let mut rec = Mp4Recorder::create_with_audio(&temp, 64, 64, 15, 640, Some(aopts))
+            .expect("create Mp4Recorder with audio");
+        assert!(
+            rec.has_audio_stream(),
+            "expected AAC audio stream on desktop Windows"
+        );
+
+        // Push 6 frames (~400ms) + 400ms of 440Hz stereo PCM.
+        let frames_per_tick = (aopts.sample_rate as usize) / 15;
+        let mut phase = 0.0_f32;
+        for i in 0..6u32 {
+            let color = [((i * 40) & 255) as u8, 150, 210, 255];
+            let img = CapturedImage::new_filled(64, 64, color).unwrap();
+            rec.push_frame(&img, Duration::from_millis((i as u64) * 66))
+                .expect("push MP4 video frame");
+
+            let mut pcm = Vec::with_capacity(frames_per_tick * 4);
+            for _ in 0..frames_per_tick {
+                let s = (phase.sin() * 6000.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+                pcm.extend_from_slice(&s.to_le_bytes());
+                phase += std::f32::consts::TAU * 440.0 / aopts.sample_rate as f32;
+            }
+            rec.push_audio_pcm(&pcm).expect("push MP4 audio PCM");
+        }
+
+        let frames = rec.finish().expect("finish MP4+AAC");
+        assert_eq!(frames, 6);
+
+        let bytes = std::fs::read(&temp).expect("read MP4+AAC output");
+        assert!(bytes.windows(4).any(|w| w == b"ftyp"));
+        assert!(
+            bytes.windows(4).any(|w| w == b"mp4a"),
+            "expected mp4a AAC sample entry box in MP4 output"
         );
         let _ = std::fs::remove_file(&temp);
     }
