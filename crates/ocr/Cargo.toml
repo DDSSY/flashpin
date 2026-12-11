@@ -1,0 +1,17 @@
+[package]
+name = "ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+capture = { path = "../capture" }
+image.workspace = true
+ort.workspace = true
+rqrr.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

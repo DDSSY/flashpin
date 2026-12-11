@@ -1,0 +1,97 @@
+name: Release FlashPin
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.1.0)"
+        required: true
+        default: "1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".TrimStart('v', 'V')
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart('v', 'V')
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Cache PP-OCRv6 & ONNX Runtime models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/FlashPin/models
+          key: ${{ runner.os }}-paddle-ocr-v6-small
+
+      - name: Download OCR assets if missing
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: .\scripts\setup-paddle-ocr.ps1
+
+      - name: Run workspace unit tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release binary (release-dist)
+        shell: pwsh
+        run: cargo build --profile release-dist -p app --locked
+
+      - name: Package portable zip, app-only zip, Inno Setup & latest.json
+        shell: pwsh
+        run: |
+          # Ensure Inno Setup is installed on the runner if not already in default path
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+          }
+          .\scripts\package-release.ps1 `
+            -SkipBuild `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -RepoSlug "${{ github.repository }}" `
+            -OutRoot "dist"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "闪贴 (FlashPin) ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist\artifacts\flashpin-v${{ steps.ver.outputs.version }}-win64-setup.exe
+            dist\artifacts\flashpin-v${{ steps.ver.outputs.version }}-win64-portable.zip
+            dist\artifacts\flashpin-v${{ steps.ver.outputs.version }}-win64-app-only.zip
+            dist\artifacts\latest.json
+            dist\artifacts\SHA256SUMS.txt

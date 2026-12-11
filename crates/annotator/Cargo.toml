@@ -1,0 +1,9 @@
+[package]
+name = "annotator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+capture = { path = "../capture" }
+windows.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "pin-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+annotator = { path = "../annotator" }
+anyhow.workspace = true
+capture = { path = "../capture" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+ocr = { path = "../ocr" }
+raw-window-handle.workspace = true
+region-detect = { path = "../region-detect" }
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+windows.workspace = true

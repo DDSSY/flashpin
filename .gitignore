@@ -1,0 +1,28 @@
+# Build & local toolchain overrides (machine-specific paths / mirrors)
+/target
+/.cargo/config.toml
+/rust-toolchain.toml
+
+# Release & packaging outputs
+/dist
+*.zip
+*.exe
+!crates/**/assets/*
+*.log
+*.old
+*.new
+*.bak
+
+# User runtime configs & caches (never commit secrets or personal paths)
+config.json
+translate_cache.json
+history.json
+history/
+models/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

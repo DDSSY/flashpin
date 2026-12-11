@@ -1,0 +1,1026 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use capture::{
+    capture_rect, composite_system_cursor, draw_click_ripple, draw_keystroke_hud,
+    enumerate_monitors, start_monitor_stream, CaptureBackend, GifRecorder, Mp4Recorder, Point,
+    Rect, WgcStreamSession,
+};
+use eframe::egui;
+use egui::{CornerRadius, Key, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, Rectangle, SelectObject,
+    HBRUSH, PAINTSTRUCT, PS_SOLID,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
+    VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
+    LWA_COLORKEY, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+
+use crate::icons::{
+    action_pill_button_toned, apply_polished_dark_theme, tool_icon_button_toned, IconButtonTone,
+    IconKind,
+};
+use crate::overlay::install_cjk_fonts;
+use crate::theme;
+
+const REC_CHROMA_KEY: COLORREF = COLORREF(0x00FF_00FF);
+const REC_BORDER_RED: COLORREF = COLORREF(0x0044_44EF); // RGB(239, 68, 68) in BGR
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordFormat {
+    #[default]
+    Gif,
+    Mp4,
+}
+
+#[derive(Debug, Clone)]
+pub enum RecordFinishAction {
+    Saved { path: PathBuf, frames: usize },
+    Cancelled,
+}
+
+pub type PickSavePathFn = Arc<dyn Fn(&std::path::Path) -> Option<PathBuf> + Send + Sync>;
+
+pub struct RecordWindowOptions {
+    pub capture_rect: Rect,
+    pub desktop_rect: Rect,
+    pub save_path: PathBuf,
+    pub format: RecordFormat,
+    pub initial_fps: u16,
+    pub include_cursor: bool,
+    pub highlight_clicks: bool,
+    pub on_pick_save_path: Option<PickSavePathFn>,
+    pub on_pick_mp4_path: Option<PickSavePathFn>,
+}
+
+struct SharedRecordState {
+    frames: usize,
+    elapsed_ms: u64,
+    status: String,
+    result_frames: Option<usize>,
+    error: Option<String>,
+}
+
+struct RecordBorderGuard {
+    hwnd_raw: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RecordBorderGuard {
+    fn spawn(capture_rect: Rect) -> Self {
+        let (tx, rx) = mpsc::channel::<isize>();
+        let thread = thread::spawn(move || {
+            run_rec_border_loop(capture_rect, tx);
+        });
+        let hwnd_raw = rx.recv_timeout(Duration::from_millis(600)).unwrap_or(0);
+        Self {
+            hwnd_raw,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for RecordBorderGuard {
+    fn drop(&mut self) {
+        if self.hwnd_raw != 0 {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_rec_border_loop(capture_rect: Rect, ready_tx: mpsc::Sender<isize>) {
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            let _ = ready_tx.send(0);
+            return;
+        };
+        let class_name = w!("FlashPinRecordBorderClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(rec_border_wnd_proc),
+            hInstance: hmod.into(),
+            hbrBackground: CreateSolidBrush(REC_CHROMA_KEY),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let pad = 3_i32;
+        let bx = capture_rect.x - pad;
+        let by = capture_rect.y - pad;
+        let bw = (capture_rect.width + pad * 2).max(12);
+        let bh = (capture_rect.height + pad * 2).max(12);
+
+        let ex_style =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let Ok(hwnd) = CreateWindowExW(
+            ex_style,
+            class_name,
+            w!(""),
+            WS_POPUP | WS_VISIBLE,
+            bx,
+            by,
+            bw,
+            bh,
+            None,
+            None,
+            Some(hmod.into()),
+            None,
+        ) else {
+            let _ = ready_tx.send(0);
+            return;
+        };
+
+        let _ = SetLayeredWindowAttributes(hwnd, REC_CHROMA_KEY, 255, LWA_COLORKEY);
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            bx,
+            by,
+            bw,
+            bh,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ready_tx.send(hwnd.0 as isize);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn rec_border_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(REC_CHROMA_KEY);
+            let pen = CreatePen(PS_SOLID, 3, REC_BORDER_RED);
+            let old_brush = SelectObject(hdc, HBRUSH(bg.0).into());
+            let old_pen = SelectObject(hdc, pen.into());
+            let _ = Rectangle(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1);
+            let _ = SelectObject(hdc, old_pen);
+            let _ = SelectObject(hdc, old_brush);
+            let _ = DeleteObject(pen.into());
+            let _ = DeleteObject(bg.into());
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+struct RecordWindowApp {
+    capture_rect: Rect,
+    desktop_rect: Rect,
+    save_path: PathBuf,
+    format: RecordFormat,
+    include_cursor: bool,
+    hwnd: Option<HWND>,
+    positioned: bool,
+    reveal_frames: u8,
+
+    shared: Arc<Mutex<SharedRecordState>>,
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    fps_target: Arc<AtomicU16>,
+    highlight_clicks_flag: Arc<AtomicBool>,
+    show_keystrokes_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    _border_guard: RecordBorderGuard,
+    on_pick_save_path: Option<PickSavePathFn>,
+    on_pick_mp4_path: Option<PickSavePathFn>,
+
+    prev_esc_down: bool,
+    outcome: Arc<Mutex<RecordFinishAction>>,
+}
+
+/// Launches the compact always-on-top GIF/MP4 screen recording controller outside `capture_rect`.
+pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordFinishAction> {
+    let win_w = 548.0_f32;
+    let win_h = 52.0_f32;
+    let desk = options.desktop_rect;
+    let r = options.capture_rect;
+
+    let (init_x, init_y) = compute_rec_pos(r, desk, win_w as i32, win_h as i32);
+
+    let outcome = Arc::new(Mutex::new(RecordFinishAction::Cancelled));
+    let outcome_clone = Arc::clone(&outcome);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let fps_target = Arc::new(AtomicU16::new(options.initial_fps.clamp(5, 30)));
+    let highlight_clicks_flag = Arc::new(AtomicBool::new(options.highlight_clicks));
+    let show_keystrokes_flag = Arc::new(AtomicBool::new(false));
+    let border_guard = RecordBorderGuard::spawn(r);
+
+    let save_path = match options.format {
+        RecordFormat::Gif => options.save_path.with_extension("gif"),
+        RecordFormat::Mp4 => options.save_path.with_extension("mp4"),
+    };
+    let status_lbl = match options.format {
+        RecordFormat::Gif => "正在录制 GIF...".to_string(),
+        RecordFormat::Mp4 => "正在录制 MP4 (H.264)...".to_string(),
+    };
+
+    let shared = Arc::new(Mutex::new(SharedRecordState {
+        frames: 0,
+        elapsed_ms: 0,
+        status: status_lbl,
+        result_frames: None,
+        error: None,
+    }));
+
+    let worker = spawn_record_worker(
+        r,
+        save_path.clone(),
+        options.format,
+        options.include_cursor,
+        Arc::clone(&highlight_clicks_flag),
+        Arc::clone(&show_keystrokes_flag),
+        Arc::clone(&shared),
+        Arc::clone(&stop_flag),
+        Arc::clone(&paused_flag),
+        Arc::clone(&fps_target),
+    );
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("闪贴 · 区域录屏")
+        .with_icon(crate::icons::app_icon_data())
+        .with_visible(false)
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_drag_and_drop(false)
+        .with_position([init_x as f32, init_y as f32])
+        .with_inner_size([win_w, win_h]);
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        wgpu_options: Default::default(),
+        ..Default::default()
+    };
+
+    let mut holder = Some((
+        r,
+        desk,
+        save_path,
+        options.format,
+        options.include_cursor,
+        shared,
+        stop_flag,
+        paused_flag,
+        fps_target,
+        highlight_clicks_flag,
+        show_keystrokes_flag,
+        worker,
+        border_guard,
+        options.on_pick_save_path,
+        options.on_pick_mp4_path,
+    ));
+
+    eframe::run_native(
+        "闪贴 · 区域录屏",
+        native_options,
+        Box::new(move |cc| {
+            install_cjk_fonts(&cc.egui_ctx);
+            apply_polished_dark_theme(&cc.egui_ctx);
+            let hwnd = cc.window_handle().ok().and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+                _ => None,
+            });
+            if let Some(h) = hwnd {
+                theme::apply_win11_light_chrome(h);
+                theme::disable_window_transitions(h);
+                theme::set_window_cloaked(h, true);
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                }
+                cc.egui_ctx
+                    .send_viewport_cmd(ViewportCommand::Visible(true));
+            }
+            let (
+                capture_rect,
+                desktop_rect,
+                save_path,
+                format,
+                include_cursor,
+                shared,
+                stop_flag,
+                paused_flag,
+                fps_target,
+                highlight_clicks_flag,
+                show_keystrokes_flag,
+                worker,
+                border_guard,
+                on_pick_save_path,
+                on_pick_mp4_path,
+            ) = holder.take().expect("record creator runs once");
+            Ok(Box::new(RecordWindowApp {
+                capture_rect,
+                desktop_rect,
+                save_path,
+                format,
+                include_cursor,
+                hwnd,
+                positioned: false,
+                reveal_frames: 0,
+                shared,
+                stop_flag,
+                paused_flag,
+                fps_target,
+                highlight_clicks_flag,
+                show_keystrokes_flag,
+                worker: Some(worker),
+                _border_guard: border_guard,
+                on_pick_save_path,
+                on_pick_mp4_path,
+                prev_esc_down: true,
+                outcome: outcome_clone,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow!("failed to run record window: {e}"))?;
+
+    let final_act = outcome
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(RecordFinishAction::Cancelled);
+    Ok(final_act)
+}
+
+fn compute_rec_pos(r: Rect, desk: Rect, phys_w: i32, phys_h: i32) -> (i32, i32) {
+    let gap = 10_i32;
+    let x =
+        r.x.clamp(desk.x + 8, (desk.right() - phys_w - 8).max(desk.x + 8));
+    let y = if r.bottom() + gap + phys_h <= desk.bottom() {
+        r.bottom() + gap
+    } else if r.y - gap - phys_h >= desk.y {
+        r.y - gap - phys_h
+    } else {
+        (desk.bottom() - phys_h - 12).max(desk.y + 8)
+    };
+    (x, y)
+}
+
+enum RecorderSink {
+    Gif(GifRecorder),
+    Mp4(Mp4Recorder),
+}
+
+impl RecorderSink {
+    fn push_frame(
+        &mut self,
+        img: &capture::CapturedImage,
+        frame_ms: u16,
+        elapsed: Duration,
+    ) -> capture::Result<()> {
+        match self {
+            Self::Gif(g) => g.push_frame(img, frame_ms),
+            Self::Mp4(m) => m.push_frame(img, elapsed),
+        }
+    }
+
+    fn frame_count(&self) -> usize {
+        match self {
+            Self::Gif(g) => g.frame_count(),
+            Self::Mp4(m) => m.frame_count(),
+        }
+    }
+
+    fn finish(self) -> capture::Result<usize> {
+        match self {
+            Self::Gif(g) => g.finish(),
+            Self::Mp4(m) => m.finish(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_record_worker(
+    rect: Rect,
+    save_path: PathBuf,
+    format: RecordFormat,
+    include_cursor: bool,
+    highlight_clicks: Arc<AtomicBool>,
+    show_keystrokes: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedRecordState>>,
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    fps_target: Arc<AtomicU16>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let init_fps = fps_target.load(Ordering::Acquire).clamp(5, 30);
+        let mut rec = match format {
+            RecordFormat::Gif => match GifRecorder::new(&save_path, 960) {
+                Ok(g) => RecorderSink::Gif(g),
+                Err(e) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.error = Some(format!("初始化 GIF 编码器失败: {e}"));
+                    }
+                    return;
+                }
+            },
+            RecordFormat::Mp4 => {
+                match Mp4Recorder::create(
+                    &save_path,
+                    rect.width as u32,
+                    rect.height as u32,
+                    init_fps,
+                    1920,
+                ) {
+                    Ok(m) => RecorderSink::Mp4(m),
+                    Err(e) => {
+                        if let Ok(mut g) = shared.lock() {
+                            g.error = Some(format!("初始化 MP4 编码器失败: {e}"));
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+
+        let wgc_stream: Option<WgcStreamSession> = enumerate_monitors()
+            .ok()
+            .and_then(|mons| mons.into_iter().find(|m| m.rect.contains_rect(rect)))
+            .and_then(|mon| {
+                let hdr_nits = mon.hdr_enabled.then_some(mon.sdr_white_nits.max(80) as f32);
+                start_monitor_stream(mon.hmonitor_raw, mon.rect, rect, hdr_nits).ok()
+            });
+
+        let mut active_ms = 0_u64;
+        let mut prev_lbutton = false;
+        let mut prev_rbutton = false;
+        let mut ripples: Vec<(Instant, Point, bool)> = Vec::new();
+        let mut prev_pressed_vks: Vec<i32> = Vec::new();
+        let mut last_keystroke: Option<(String, Instant)> = None;
+        let origin = Point::new(rect.x, rect.y);
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let fps = fps_target.load(Ordering::Acquire).clamp(5, 30) as u64;
+            let frame_ms = (1000 / fps).max(20);
+            let tick_start = Instant::now();
+
+            if highlight_clicks.load(Ordering::Acquire) {
+                let (l_down, r_down, pt) = unsafe {
+                    let ld = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let rd = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    (ld, rd, Point::new(p.x, p.y))
+                };
+                if l_down && !prev_lbutton {
+                    ripples.push((Instant::now(), pt, false));
+                }
+                if r_down && !prev_rbutton {
+                    ripples.push((Instant::now(), pt, true));
+                }
+                prev_lbutton = l_down;
+                prev_rbutton = r_down;
+                ripples.retain(|(t, _, _)| t.elapsed() <= Duration::from_millis(360));
+            } else {
+                ripples.clear();
+            }
+
+            if show_keystrokes.load(Ordering::Acquire) {
+                if let Some(chord) = poll_active_keystroke_label(&mut prev_pressed_vks) {
+                    last_keystroke = Some((chord, Instant::now()));
+                }
+            } else {
+                prev_pressed_vks.clear();
+                last_keystroke = None;
+            }
+
+            if !paused_flag.load(Ordering::Acquire) {
+                let captured = wgc_stream
+                    .as_ref()
+                    .and_then(|s| s.latest_frame())
+                    .or_else(|| capture_rect(rect, CaptureBackend::Gdi).ok());
+
+                if let Some(mut frame) = captured {
+                    if include_cursor {
+                        composite_system_cursor(&mut frame, origin);
+                    }
+                    if !ripples.is_empty() {
+                        for &(t, pt, is_right) in &ripples {
+                            let prog = (t.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0);
+                            draw_click_ripple(&mut frame, origin, pt, prog, is_right);
+                        }
+                    }
+                    if let Some((ref label, t)) = last_keystroke {
+                        if t.elapsed() < Duration::from_millis(900) {
+                            draw_keystroke_hud(&mut frame, label);
+                        } else {
+                            last_keystroke = None;
+                        }
+                    }
+                    if rec
+                        .push_frame(&frame, frame_ms as u16, Duration::from_millis(active_ms))
+                        .is_ok()
+                    {
+                        active_ms += frame_ms;
+                        if let Ok(mut g) = shared.lock() {
+                            g.frames = rec.frame_count();
+                            g.elapsed_ms = active_ms;
+                        }
+                    }
+                }
+            }
+
+            let spent = tick_start.elapsed();
+            let target = Duration::from_millis(frame_ms);
+            if spent < target {
+                thread::sleep(target - spent);
+            }
+        }
+
+        if let Some(s) = wgc_stream {
+            s.stop();
+        }
+
+        match rec.finish() {
+            Ok(frames) => {
+                if let Ok(mut g) = shared.lock() {
+                    g.result_frames = Some(frames);
+                }
+            }
+            Err(e) => {
+                if let Ok(mut g) = shared.lock() {
+                    g.error = Some(format!("写入录屏文件失败: {e}"));
+                }
+            }
+        }
+    })
+}
+
+impl RecordWindowApp {
+    fn stop_and_finish(&mut self, ctx: &egui::Context, save: bool) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let frames = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|g| g.result_frames)
+            .unwrap_or(0);
+
+        let act = if save && frames > 0 {
+            let picker_opt = match self.format {
+                RecordFormat::Gif => self.on_pick_save_path.as_ref(),
+                RecordFormat::Mp4 => self
+                    .on_pick_mp4_path
+                    .as_ref()
+                    .or(self.on_pick_save_path.as_ref()),
+            };
+            let final_path = if let Some(picker) = picker_opt {
+                if let Some(chosen) = picker(&self.save_path) {
+                    if chosen != self.save_path {
+                        let _ = std::fs::rename(&self.save_path, &chosen).or_else(|_| {
+                            std::fs::copy(&self.save_path, &chosen).map(|_| {
+                                let _ = std::fs::remove_file(&self.save_path);
+                            })
+                        });
+                    }
+                    chosen
+                } else {
+                    self.save_path.clone()
+                }
+            } else {
+                self.save_path.clone()
+            };
+            RecordFinishAction::Saved {
+                path: final_path,
+                frames,
+            }
+        } else {
+            let _ = std::fs::remove_file(&self.save_path);
+            RecordFinishAction::Cancelled
+        };
+
+        if let Ok(mut g) = self.outcome.lock() {
+            *g = act;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
+
+impl Drop for RecordWindowApp {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl eframe::App for RecordWindowApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_millis(80));
+
+        if !self.positioned {
+            self.positioned = true;
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let phys_w = (548.0 * ppp).round() as i32;
+            let phys_h = (52.0 * ppp).round() as i32;
+            let (px, py) = compute_rec_pos(self.capture_rect, self.desktop_rect, phys_w, phys_h);
+            if let Some(hwnd) = self.hwnd {
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        px,
+                        py,
+                        phys_w,
+                        phys_h,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+
+        if self.reveal_frames == 0 {
+            self.reveal_frames = 1;
+            ctx.request_repaint();
+        } else if self.reveal_frames == 1 {
+            self.reveal_frames = 2;
+            if let Some(hwnd) = self.hwnd {
+                theme::set_window_cloaked(hwnd, false);
+            }
+        }
+
+        let esc_now = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+        let global_esc = esc_now && !self.prev_esc_down;
+        self.prev_esc_down = esc_now;
+
+        let (egui_esc, enter) =
+            ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+        if global_esc || (!esc_now && egui_esc) {
+            self.stop_and_finish(&ctx, false);
+            return;
+        }
+        if enter {
+            self.stop_and_finish(&ctx, true);
+            return;
+        }
+
+        let (frames, elapsed_ms, status, err) = if let Ok(g) = self.shared.lock() {
+            (g.frames, g.elapsed_ms, g.status.clone(), g.error.clone())
+        } else {
+            (0, 0, String::new(), None)
+        };
+
+        let mut finish_req: Option<bool> = None;
+        let paused = self.paused_flag.load(Ordering::Acquire);
+        let cur_fps = self.fps_target.load(Ordering::Acquire);
+        let click_fx = self.highlight_clicks_flag.load(Ordering::Acquire);
+        let key_hud = self.show_keystrokes_flag.load(Ordering::Acquire);
+
+        let drag_bg = ui.interact(ui.max_rect(), ui.scope_id().with("rec_drag"), Sense::drag());
+        if drag_bg.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        egui::Frame::NONE
+            .fill(theme::SURFACE_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, theme::BORDER_FLOAT))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                let mut switch_fmt_req = None;
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // 录制状态指示点（录制中柔和呼吸，暂停时常亮琥珀黄）
+                    let pulse = (ctx.input(|i| i.time) * 3.8).sin() as f32 * 0.5 + 0.5;
+                    let dot_col = if paused {
+                        theme::WARNING
+                    } else {
+                        theme::DANGER
+                    };
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    if !paused {
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            6.5,
+                            dot_col.gamma_multiply(0.14 + 0.16 * pulse),
+                        );
+                    }
+                    ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+
+                    // MM:SS.d 等宽计时器
+                    let total_tenths = elapsed_ms / 100;
+                    let mins = total_tenths / 600;
+                    let secs_rem = (total_tenths % 600) / 10;
+                    let tenths = total_tenths % 10;
+                    let timer_text = format!("{mins:02}:{secs_rem:02}.{tenths}");
+                    let timer_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(timer_text)
+                                .monospace()
+                                .size(13.5)
+                                .strong()
+                                .color(if paused {
+                                    theme::WARNING
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
+                        )
+                        .selectable(false)
+                        .sense(Sense::drag()),
+                    );
+                    if timer_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if let Some(e) = &err {
+                        let _ = timer_resp.on_hover_text(e);
+                    } else if !status.is_empty() {
+                        let _ = timer_resp.on_hover_text(format!(
+                            "{}×{} · {frames} 帧\n{status}\n拖动胶囊可移动位置",
+                            self.capture_rect.width, self.capture_rect.height
+                        ));
+                    }
+
+                    ui.label(
+                        RichText::new(format!("{frames}f"))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+
+                    // 竖向发丝分隔线
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_r.center().x, sep_r.top() + 2.0),
+                            egui::pos2(sep_r.center().x, sep_r.bottom() - 2.0),
+                        ],
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    );
+
+                    // 格式切换胶囊
+                    let fmt_label = match self.format {
+                        RecordFormat::Gif => "GIF",
+                        RecordFormat::Mp4 => "MP4",
+                    };
+                    if theme::segmented_chip(ui, fmt_label, self.format == RecordFormat::Mp4, true)
+                        .on_hover_text("切换输出格式 (GIF / MP4) 并重新开始录制")
+                        .clicked()
+                    {
+                        switch_fmt_req = Some(match self.format {
+                            RecordFormat::Gif => RecordFormat::Mp4,
+                            RecordFormat::Mp4 => RecordFormat::Gif,
+                        });
+                    }
+
+                    // 帧率切换胶囊
+                    let next_fps = match cur_fps {
+                        0..=12 => 15,
+                        13..=19 => 24,
+                        20..=27 => 30,
+                        _ => 10,
+                    };
+                    if theme::segmented_chip(
+                        ui,
+                        &format!("{cur_fps}fps"),
+                        false,
+                        self.format == RecordFormat::Gif,
+                    )
+                    .on_hover_text("切换录制帧率 (10 / 15 / 24 / 30 FPS；MP4 固定初始帧率)")
+                    .clicked()
+                    {
+                        self.fps_target.store(next_fps, Ordering::Release);
+                    }
+
+                    // 点击波纹开关
+                    if theme::segmented_chip(ui, "波纹", click_fx, true)
+                        .on_hover_text("录制鼠标左右键点击波纹动画")
+                        .clicked()
+                    {
+                        self.highlight_clicks_flag
+                            .store(!click_fx, Ordering::Release);
+                    }
+
+                    // 键盘按键 HUD 开关
+                    if theme::segmented_chip(ui, "按键", key_hud, true)
+                        .on_hover_text("在录制画面底部实时显示快捷键/按键提示胶囊")
+                        .clicked()
+                    {
+                        self.show_keystrokes_flag.store(!key_hud, Ordering::Release);
+                    }
+
+                    // 右侧主操作组：取消 / 暂停继续 / 完成保存
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if tool_icon_button_toned(
+                            ui,
+                            IconKind::Close,
+                            false,
+                            true,
+                            IconButtonTone::Danger,
+                            28.0,
+                            "取消并丢弃录制 (Esc)",
+                        )
+                        .clicked()
+                        {
+                            finish_req = Some(false);
+                        }
+                        if action_pill_button_toned(
+                            ui,
+                            IconKind::Check,
+                            "完成",
+                            IconButtonTone::Success,
+                            true,
+                        )
+                        .on_hover_text("停止录制并保存 (Enter)")
+                        .clicked()
+                        {
+                            finish_req = Some(true);
+                        }
+                        if tool_icon_button_toned(
+                            ui,
+                            if paused {
+                                IconKind::Play
+                            } else {
+                                IconKind::Pause
+                            },
+                            paused,
+                            true,
+                            IconButtonTone::Default,
+                            28.0,
+                            if paused {
+                                "继续录制"
+                            } else {
+                                "暂停录制"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.paused_flag.store(!paused, Ordering::Release);
+                        }
+                    });
+                });
+
+                if let Some(next_fmt) = switch_fmt_req {
+                    self.stop_flag.store(true, Ordering::Release);
+                    if let Some(worker) = self.worker.take() {
+                        let _ = worker.join();
+                    }
+                    let _ = std::fs::remove_file(&self.save_path);
+                    self.format = next_fmt;
+                    self.save_path = match next_fmt {
+                        RecordFormat::Gif => self.save_path.with_extension("gif"),
+                        RecordFormat::Mp4 => self.save_path.with_extension("mp4"),
+                    };
+                    self.stop_flag = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut g) = self.shared.lock() {
+                        g.frames = 0;
+                        g.elapsed_ms = 0;
+                        g.result_frames = None;
+                        g.error = None;
+                        g.status = match next_fmt {
+                            RecordFormat::Gif => "已切换为 GIF 录屏...".to_string(),
+                            RecordFormat::Mp4 => "已切换为 MP4 (H.264) 录屏...".to_string(),
+                        };
+                    }
+                    self.worker = Some(spawn_record_worker(
+                        self.capture_rect,
+                        self.save_path.clone(),
+                        self.format,
+                        self.include_cursor,
+                        Arc::clone(&self.highlight_clicks_flag),
+                        Arc::clone(&self.show_keystrokes_flag),
+                        Arc::clone(&self.shared),
+                        Arc::clone(&self.stop_flag),
+                        Arc::clone(&self.paused_flag),
+                        Arc::clone(&self.fps_target),
+                    ));
+                }
+            });
+
+        if let Some(save) = finish_req {
+            self.stop_and_finish(&ctx, save);
+        }
+    }
+}
+
+fn poll_active_keystroke_label(prev_down: &mut Vec<i32>) -> Option<String> {
+    unsafe {
+        let is_down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+        let ctrl = is_down(VK_CONTROL.0 as i32);
+        let alt = is_down(VK_MENU.0 as i32);
+        let shift = is_down(VK_SHIFT.0 as i32);
+        let win = is_down(VK_LWIN.0 as i32) || is_down(VK_RWIN.0 as i32);
+
+        let mut candidates: Vec<(i32, &'static str)> = vec![
+            (VK_RETURN.0 as i32, "Enter"),
+            (VK_SPACE.0 as i32, "Space"),
+            (VK_TAB.0 as i32, "Tab"),
+            (VK_BACK.0 as i32, "Backspace"),
+            (VK_DELETE.0 as i32, "Del"),
+            (VK_ESCAPE.0 as i32, "Esc"),
+            (VK_LEFT.0 as i32, "Left"),
+            (VK_UP.0 as i32, "Up"),
+            (VK_RIGHT.0 as i32, "Right"),
+            (VK_DOWN.0 as i32, "Down"),
+        ];
+        let f_labels = [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+        ];
+        for (idx, lbl) in f_labels.iter().enumerate() {
+            candidates.push((0x70 + idx as i32, *lbl));
+        }
+
+        let mut newly_pressed: Option<String> = None;
+        let mut current_down: Vec<i32> = Vec::new();
+
+        for (vk, name) in &candidates {
+            if is_down(*vk) {
+                current_down.push(*vk);
+                if !prev_down.contains(vk) && newly_pressed.is_none() {
+                    newly_pressed = Some((*name).to_string());
+                }
+            }
+        }
+        for code in 0x30_i32..=0x39_i32 {
+            if is_down(code) {
+                current_down.push(code);
+                if !prev_down.contains(&code) && newly_pressed.is_none() {
+                    newly_pressed = Some(((code as u8) as char).to_string());
+                }
+            }
+        }
+        for code in 0x41_i32..=0x5A_i32 {
+            if is_down(code) {
+                current_down.push(code);
+                if !prev_down.contains(&code) && newly_pressed.is_none() {
+                    newly_pressed = Some(((code as u8) as char).to_string());
+                }
+            }
+        }
+
+        *prev_down = current_down;
+        let key_lbl = newly_pressed?;
+
+        let mut parts: Vec<String> = Vec::new();
+        if ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if alt {
+            parts.push("Alt".to_string());
+        }
+        if shift {
+            parts.push("Shift".to_string());
+        }
+        if win {
+            parts.push("Win".to_string());
+        }
+        parts.push(key_lbl);
+        Some(parts.join("+"))
+    }
+}

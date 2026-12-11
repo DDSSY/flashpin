@@ -1,0 +1,22 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flashpin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+capture = { path = "../capture" }
+crc32fast.workspace = true
+flate2.workspace = true
+input-hook = { path = "../input-hook" }
+ocr = { path = "../ocr" }
+pin-ui = { path = "../pin-ui" }
+region-detect = { path = "../region-detect" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
