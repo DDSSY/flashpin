@@ -4,6 +4,14 @@
 
 ---
 
+## [v2.1.2] - 2026-12-14
+
+### 优化与修复 (Improvements & Fixes)
+- **导出文件名与保存目录旧品牌自动迁移**：
+  - `AppConfig` 加载配置时自动将从早期 `PixPin-RS` 升级遗留的文件名模板前缀（如 `PixPin_{yyyyMMdd}_{HHmmss}_{w}x{h}`）迁移为 `FlashPin_...`，并将默认保存目录从 `...\pixpin-rs` 自动迁移至 `Pictures\FlashPin` 后持久化写回。
+
+---
+
 ## [v2.1.1] - 2026-12-11
 
 ### 智能识别精准度与稳定性优化 (Hover Detection & Modal Snapping)

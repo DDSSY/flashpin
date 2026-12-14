@@ -179,13 +179,16 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let primary = Self::config_path();
-        if let Ok(cfg) = Self::load_from(&primary) {
+        if let Ok((cfg, dirty)) = Self::load_from_with_migration(&primary) {
+            if dirty {
+                let _ = cfg.save_to(&primary);
+            }
             return cfg;
         }
         // Seamless one-time migration for upgrades from PixPin-RS.
         if let Some(legacy) = Self::legacy_config_path() {
             if legacy != primary && legacy.is_file() {
-                if let Ok(cfg) = Self::load_from(&legacy) {
+                if let Ok((cfg, _)) = Self::load_from_with_migration(&legacy) {
                     let _ = cfg.save_to(&primary);
                     return cfg;
                 }
@@ -195,12 +198,42 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
+        Ok(Self::load_from_with_migration(path)?.0)
+    }
+
+    fn load_from_with_migration(path: &Path) -> Result<(Self, bool)> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Self = serde_json::from_str(&raw)?;
         if cfg.update_manifest_url.trim().is_empty() {
             cfg.update_manifest_url = default_update_manifest_url();
         }
-        Ok(cfg)
+        let dirty = cfg.migrate_legacy_branding();
+        Ok((cfg, dirty))
+    }
+
+    fn migrate_legacy_branding(&mut self) -> bool {
+        let mut changed = false;
+
+        let mut tpl = self.filename_template.clone();
+        while let Some(pos) = tpl.to_ascii_lowercase().find("pixpin") {
+            tpl.replace_range(pos..pos + 6, "FlashPin");
+            changed = true;
+        }
+        if changed {
+            self.filename_template = tpl;
+        }
+
+        let dir_trimmed = self.save_dir.trim().trim_end_matches(['\\', '/']);
+        let lower_dir = dir_trimmed.to_ascii_lowercase();
+        if lower_dir == "pixpin-rs"
+            || lower_dir.ends_with("\\pixpin-rs")
+            || lower_dir.ends_with("/pixpin-rs")
+        {
+            self.save_dir = default_save_dir().display().to_string();
+            changed = true;
+        }
+
+        changed
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -604,5 +637,26 @@ mod tests {
             3,
         );
         assert_eq!(name, "FlashPin_snip_20261208_090503_1920x1080.png");
+    }
+
+    #[test]
+    fn migrates_legacy_pixpin_branding_on_load() {
+        let path = std::env::temp_dir().join(format!(
+            "flashpin_cfg_migrate_test_{}.json",
+            std::process::id()
+        ));
+        let legacy_json = r#"{
+            "save_dir": "C:\\Users\\demo\\Pictures\\pixpin-rs",
+            "filename_template": "PixPin_{yyyyMMdd}_{HHmmss}_{w}x{h}"
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded.filename_template,
+            "FlashPin_{yyyyMMdd}_{HHmmss}_{w}x{h}"
+        );
+        assert_eq!(loaded.save_dir, default_save_dir().display().to_string());
     }
 }
