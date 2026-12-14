@@ -106,6 +106,8 @@ pub(crate) struct AppConfig {
     pub filename_template: String,
     #[serde(default)]
     pub play_capture_sound: bool,
+    #[serde(default = "default_true")]
+    pub show_capture_toast: bool,
     #[serde(default)]
     pub record_system_audio: bool,
     #[serde(default)]
@@ -147,6 +149,7 @@ impl Default for AppConfig {
             translate_fast_mode: true,
             filename_template: default_filename_template(),
             play_capture_sound: false,
+            show_capture_toast: true,
             record_system_audio: false,
             record_microphone: false,
             watermark_text: default_watermark_text(),
@@ -286,6 +289,7 @@ impl AppConfig {
             translate_fast_mode: self.translate_fast_mode,
             filename_template: self.filename_template.clone(),
             play_capture_sound: self.play_capture_sound,
+            show_capture_toast: self.show_capture_toast,
             record_system_audio: self.record_system_audio,
             record_microphone: self.record_microphone,
             watermark_text: self.watermark_text.clone(),
@@ -369,6 +373,7 @@ impl AppConfig {
                 draft.filename_template.trim().to_string()
             },
             play_capture_sound: draft.play_capture_sound,
+            show_capture_toast: draft.show_capture_toast,
             record_system_audio: draft.record_system_audio,
             record_microphone: draft.record_microphone,
             watermark_text: if draft.watermark_text.trim().is_empty() {
@@ -607,6 +612,7 @@ mod tests {
             translate_fast_mode: false,
             filename_template: default_filename_template(),
             play_capture_sound: false,
+            show_capture_toast: false,
             record_system_audio: true,
             record_microphone: true,
             watermark_text: "内部资料 · {date}".to_string(),
@@ -658,5 +664,6 @@ mod tests {
             "FlashPin_{yyyyMMdd}_{HHmmss}_{w}x{h}"
         );
         assert_eq!(loaded.save_dir, default_save_dir().display().to_string());
+        assert!(loaded.show_capture_toast);
     }
 }

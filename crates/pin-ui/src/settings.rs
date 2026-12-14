@@ -43,6 +43,7 @@ pub struct SettingsDraft {
     pub translate_fast_mode: bool,
     pub filename_template: String,
     pub play_capture_sound: bool,
+    pub show_capture_toast: bool,
     pub record_system_audio: bool,
     pub record_microphone: bool,
     pub watermark_text: String,
@@ -454,6 +455,14 @@ impl SettingsApp {
                 "截图 / 贴图完成播放提示音",
                 "在复制、保存或贴图完成时播放轻量系统反馈音",
                 &mut self.draft.play_capture_sound,
+            );
+            theme::hairline_divider_inset(ui, 38.0);
+            setting_switch_row(
+                ui,
+                IconKind::Info,
+                "截图 / 保存 / 复制完成显示提示弹窗",
+                "在屏幕右下角弹出操作完成状态与保存路径浮窗（关闭后静默完成）",
+                &mut self.draft.show_capture_toast,
             );
         });
 

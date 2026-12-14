@@ -1173,6 +1173,12 @@ pub(crate) fn maybe_play_capture_sound() {
     }
 }
 
+pub(crate) fn maybe_show_capture_toast(title: &str, body: &str) {
+    if AppConfig::load().show_capture_toast {
+        notify::show_desktop_toast(title, body);
+    }
+}
+
 pub(crate) fn make_pin_host_callbacks(
     models_dir: Option<PathBuf>,
     lang: Option<String>,
@@ -1189,7 +1195,7 @@ pub(crate) fn make_pin_host_callbacks(
             }
             clipboard::copy_image_to_clipboard(img)?;
             maybe_play_capture_sound();
-            notify::show_desktop_toast(
+            maybe_show_capture_toast(
                 "闪贴 已复制贴图",
                 &format!("{}×{} 已写入剪贴板", img.width, img.height),
             );
@@ -1200,7 +1206,7 @@ pub(crate) fn make_pin_host_callbacks(
                 return Ok(());
             }
             clipboard::copy_text_to_clipboard(text)?;
-            notify::show_desktop_toast(
+            maybe_show_capture_toast(
                 "闪贴 OCR 已复制",
                 &format!("已复制 {} 个字符", text.chars().count()),
             );
@@ -1212,7 +1218,7 @@ pub(crate) fn make_pin_host_callbacks(
             if !no_clipboard {
                 let _ = HistoryStore::default_store().record_image(img, "pin_save", None);
                 maybe_play_capture_sound();
-                notify::show_desktop_toast("闪贴 贴图已保存", &path.display().to_string());
+                maybe_show_capture_toast("闪贴 贴图已保存", &path.display().to_string());
             }
             Ok(path)
         }),
@@ -1225,7 +1231,7 @@ pub(crate) fn make_pin_host_callbacks(
                 img.save_image(&path)?;
                 let _ = HistoryStore::default_store().record_image(img, "pin_save", None);
                 maybe_play_capture_sound();
-                notify::show_desktop_toast("闪贴 贴图已保存", &path.display().to_string());
+                maybe_show_capture_toast("闪贴 贴图已保存", &path.display().to_string());
                 Ok(Some(path))
             }) as PinSaveAsFn
         }),
@@ -1368,7 +1374,7 @@ pub(crate) fn handle_snip_action(
             if let Some(path) = output {
                 img.save_image(&path)?;
                 if !no_clipboard {
-                    notify::show_desktop_toast("闪贴 已保存截图", &path.display().to_string());
+                    maybe_show_capture_toast("闪贴 已保存截图", &path.display().to_string());
                 }
                 println!(
                     "Snipped {}x{} -> saved to {}",
@@ -1378,7 +1384,7 @@ pub(crate) fn handle_snip_action(
                 );
             } else {
                 if !no_clipboard {
-                    notify::show_desktop_toast(
+                    maybe_show_capture_toast(
                         "闪贴 已复制截图",
                         &format!("{}×{} 已写入剪贴板", img.width, img.height),
                     );
@@ -1495,7 +1501,7 @@ pub(crate) fn handle_snip_action(
             if !no_clipboard {
                 let _ = HistoryStore::default_store().record_image(&img, "save", None);
                 maybe_play_capture_sound();
-                notify::show_desktop_toast("闪贴 已保存截图", &path.display().to_string());
+                maybe_show_capture_toast("闪贴 已保存截图", &path.display().to_string());
             }
             println!("Saved {}x{} -> {}", img.width, img.height, path.display());
         }
@@ -1530,7 +1536,7 @@ pub(crate) fn handle_snip_action(
             if !no_clipboard && !text.is_empty() {
                 clipboard::copy_text_to_clipboard(&text)?;
                 maybe_play_capture_sound();
-                notify::show_desktop_toast(
+                maybe_show_capture_toast(
                     "闪贴 OCR 已复制",
                     &format!("已复制 {} 个字符", text.chars().count()),
                 );
@@ -1541,7 +1547,7 @@ pub(crate) fn handle_snip_action(
             if !no_clipboard {
                 clipboard::copy_text_to_clipboard(&color_str)?;
                 maybe_play_capture_sound();
-                notify::show_desktop_toast("闪贴 已复制色值", &color_str);
+                maybe_show_capture_toast("闪贴 已复制色值", &color_str);
             }
             println!("Picked color {color_str}");
         }
@@ -1576,7 +1582,7 @@ fn run_scroll_capture(
                 clipboard::copy_image_to_clipboard(&img)?;
                 let _ = HistoryStore::default_store().record_image(&img, "scroll", None);
                 maybe_play_capture_sound();
-                notify::show_desktop_toast(
+                maybe_show_capture_toast(
                     "闪贴 长截图已复制",
                     &format!("{}×{} 已写入剪贴板", img.width, img.height),
                 );
@@ -1655,7 +1661,7 @@ fn run_scroll_capture(
                 if let Some(res) = ocr_res {
                     if !res.text.trim().is_empty() {
                         let _ = clipboard::copy_text_to_clipboard(&res.text);
-                        notify::show_desktop_toast(
+                        maybe_show_capture_toast(
                             "闪贴 长截图已贴图并 OCR",
                             &format!("已复制 {} 个识别字符", res.text.chars().count()),
                         );
@@ -1679,7 +1685,7 @@ fn run_scroll_capture(
             if !no_clipboard {
                 let _ = HistoryStore::default_store().record_image(&img, "scroll", None);
                 maybe_play_capture_sound();
-                notify::show_desktop_toast("闪贴 长截图已保存", &path.display().to_string());
+                maybe_show_capture_toast("闪贴 长截图已保存", &path.display().to_string());
             }
             println!(
                 "Scroll capture saved {}x{} -> {}",
@@ -1739,7 +1745,7 @@ fn run_record_command(
     match action {
         RecordFinishAction::Saved { path, frames } => {
             if !no_clipboard {
-                notify::show_desktop_toast(
+                maybe_show_capture_toast(
                     "闪贴 录屏已保存",
                     &format!("{frames} 帧 -> {}", path.display()),
                 );
