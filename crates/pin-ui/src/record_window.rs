@@ -440,11 +440,11 @@ impl RecorderSink {
     fn push_frame(
         &mut self,
         img: &capture::CapturedImage,
-        frame_ms: u16,
+        fallback_frame_ms: u16,
         elapsed: Duration,
     ) -> capture::Result<()> {
         match self {
-            Self::Gif(g) => g.push_frame(img, frame_ms),
+            Self::Gif(g) => g.push_frame_at(img, elapsed, fallback_frame_ms),
             Self::Mp4(m) => m.push_frame(img, elapsed),
         }
     }
@@ -461,6 +461,34 @@ impl RecorderSink {
             Self::Gif(g) => g.finish(),
             Self::Mp4(m) => m.finish(),
         }
+    }
+}
+
+struct ActiveWallClock {
+    accumulated: Duration,
+    segment_start: Option<Instant>,
+}
+
+impl ActiveWallClock {
+    fn new(initially_paused: bool) -> Self {
+        Self {
+            accumulated: Duration::ZERO,
+            segment_start: (!initially_paused).then(Instant::now),
+        }
+    }
+
+    fn sync_paused(&mut self, paused: bool) {
+        if paused {
+            if let Some(start) = self.segment_start.take() {
+                self.accumulated += start.elapsed();
+            }
+        } else if self.segment_start.is_none() {
+            self.segment_start = Some(Instant::now());
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.accumulated + self.segment_start.map_or(Duration::ZERO, |s| s.elapsed())
     }
 }
 
@@ -540,7 +568,13 @@ fn spawn_record_worker(
                 start_monitor_stream(mon.hmonitor_raw, mon.rect, rect, hdr_nits).ok()
             });
 
-        let mut active_ms = 0_u64;
+        // Discard any audio buffered during encoder/WGC stream initialization so audio aligns with frame 0.
+        if let Some(ref ac) = audio_capture {
+            let _ = ac.take_mixed_pcm_i16(AUDIO_SAMPLE_RATE as usize);
+        }
+
+        let mut clock = ActiveWallClock::new(paused_flag.load(Ordering::Acquire));
+        let mut next_deadline = Instant::now();
         let mut pushed_audio_samples = 0_u64;
         let mut prev_lbutton = false;
         let mut prev_rbutton = false;
@@ -551,8 +585,10 @@ fn spawn_record_worker(
 
         while !stop_flag.load(Ordering::Acquire) {
             let fps = fps_target.load(Ordering::Acquire).clamp(5, 30) as u64;
-            let frame_ms = (1000 / fps).max(20);
-            let tick_start = Instant::now();
+            let frame_step = Duration::from_nanos(1_000_000_000 / fps);
+            let fallback_ms = (1000 / fps).max(20) as u16;
+            let paused = paused_flag.load(Ordering::Acquire);
+            clock.sync_paused(paused);
 
             if highlight_clicks.load(Ordering::Acquire) {
                 let (l_down, r_down, pt) = unsafe {
@@ -584,7 +620,7 @@ fn spawn_record_worker(
                 last_keystroke = None;
             }
 
-            if !paused_flag.load(Ordering::Acquire) {
+            if !paused {
                 let captured = wgc_stream
                     .as_ref()
                     .and_then(|s| s.latest_frame())
@@ -607,14 +643,14 @@ fn spawn_record_worker(
                             last_keystroke = None;
                         }
                     }
-                    if rec
-                        .push_frame(&frame, frame_ms as u16, Duration::from_millis(active_ms))
-                        .is_ok()
-                    {
-                        active_ms += frame_ms;
+                    let active_elapsed = clock.elapsed();
+                    if rec.push_frame(&frame, fallback_ms, active_elapsed).is_ok() {
+                        let active_ms = active_elapsed.as_millis() as u64;
                         if let (RecorderSink::Mp4(mp4), Some(ac)) = (&mut rec, &audio_capture) {
                             if mp4.has_audio_stream() {
-                                let target_samples = (active_ms * AUDIO_SAMPLE_RATE as u64) / 1000;
+                                let target_samples =
+                                    ((active_elapsed.as_micros() * AUDIO_SAMPLE_RATE as u128)
+                                        / 1_000_000) as u64;
                                 let need = target_samples.saturating_sub(pushed_audio_samples);
                                 if need > 0 {
                                     let pcm = ac.take_mixed_pcm_i16(need as usize);
@@ -632,10 +668,14 @@ fn spawn_record_worker(
                 }
             }
 
-            let spent = tick_start.elapsed();
-            let target = Duration::from_millis(frame_ms);
-            if spent < target {
-                thread::sleep(target - spent);
+            next_deadline += frame_step;
+            let now = Instant::now();
+            if now < next_deadline {
+                thread::sleep(next_deadline - now);
+            } else {
+                // Capture/encoding fell behind target FPS; reset deadline without burst-catching up
+                // because timestamps already track real wall-clock `clock.elapsed()`.
+                next_deadline = now;
             }
         }
 

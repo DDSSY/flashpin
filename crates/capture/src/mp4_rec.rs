@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -53,6 +54,7 @@ pub struct Mp4Recorder {
     height: u32,
     fps: u16,
     frames: usize,
+    pending_sample: Option<(IMFSample, i64)>,
     output_path: PathBuf,
     mf_started: bool,
 }
@@ -125,6 +127,7 @@ impl Mp4Recorder {
                     height,
                     fps,
                     frames: 0,
+                    pending_sample: None,
                     output_path,
                     mf_started: true,
                 })
@@ -267,12 +270,20 @@ impl Mp4Recorder {
             let sample: IMFSample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
 
-            let sample_time_100ns = (elapsed.as_nanos() / 100) as i64;
-            let dur_100ns = (10_000_000_i64 / (self.fps as i64)).max(100_000);
+            let raw_time_100ns = (elapsed.as_nanos() / 100) as i64;
+            let sample_time_100ns =
+                if let Some((prev_sample, prev_time)) = self.pending_sample.take() {
+                    let cur_time = raw_time_100ns.max(prev_time + 10_000);
+                    let dur_100ns = (cur_time - prev_time).max(10_000);
+                    prev_sample.SetSampleDuration(dur_100ns)?;
+                    self.sink_writer
+                        .WriteSample(self.stream_index, &prev_sample)?;
+                    cur_time
+                } else {
+                    raw_time_100ns.max(0)
+                };
             sample.SetSampleTime(sample_time_100ns)?;
-            sample.SetSampleDuration(dur_100ns)?;
-
-            self.sink_writer.WriteSample(self.stream_index, &sample)?;
+            self.pending_sample = Some((sample, sample_time_100ns));
         }
 
         self.frames += 1;
@@ -319,9 +330,9 @@ impl Mp4Recorder {
         Ok(())
     }
 
-    fn fit_bgra(&self, img: &CapturedImage) -> Result<Vec<u8>> {
+    fn fit_bgra<'a>(&self, img: &'a CapturedImage) -> Result<Cow<'a, [u8]>> {
         if img.width == self.width && img.height == self.height {
-            return Ok(img.bgra.clone());
+            return Ok(Cow::Borrowed(&img.bgra));
         }
         let rgba = img.to_rgba();
         let src_buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(img.width, img.height, rgba)
@@ -333,13 +344,19 @@ impl Mp4Recorder {
             px.swap(0, 2);
             px[3] = 255;
         }
-        Ok(bgra)
+        Ok(Cow::Owned(bgra))
     }
 
     /// Finalizes the MP4 container and flushes the H.264 stream to disk.
     pub fn finish(mut self) -> Result<usize> {
         let count = self.frames;
         unsafe {
+            if let Some((last_sample, _)) = self.pending_sample.take() {
+                let nominal_dur_100ns = (10_000_000_i64 / (self.fps as i64)).max(100_000);
+                last_sample.SetSampleDuration(nominal_dur_100ns)?;
+                self.sink_writer
+                    .WriteSample(self.stream_index, &last_sample)?;
+            }
             self.sink_writer.Finalize()?;
             if self.mf_started {
                 let _ = MFShutdown();
@@ -435,5 +452,46 @@ mod tests {
             "expected mp4a AAC sample entry box in MP4 output"
         );
         let _ = std::fs::remove_file(&temp);
+    }
+
+    fn parse_mvhd_duration_ms(mp4_bytes: &[u8]) -> Option<u64> {
+        let pos = mp4_bytes.windows(4).position(|w| w == b"mvhd")?;
+        let body = mp4_bytes.get(pos + 4..)?;
+        let version = *body.first()?;
+        if version == 0 && body.len() >= 20 {
+            let timescale = u32::from_be_bytes(body[12..16].try_into().ok()?) as u64;
+            let duration = u32::from_be_bytes(body[16..20].try_into().ok()?) as u64;
+            return (timescale > 0).then(|| (duration * 1000) / timescale);
+        } else if version == 1 && body.len() >= 32 {
+            let timescale = u32::from_be_bytes(body[20..24].try_into().ok()?) as u64;
+            let duration = u64::from_be_bytes(body[24..32].try_into().ok()?);
+            return (timescale > 0).then(|| (duration * 1000) / timescale);
+        }
+        None
+    }
+
+    #[test]
+    fn mp4_preserves_wall_clock_duration_when_capture_is_slower_than_target_fps() {
+        let temp = std::env::temp_dir().join("flashpin_test_vfr_duration.mp4");
+        let _ = std::fs::remove_file(&temp);
+
+        // Configured at 24fps, but frames actually arrive every 200ms (~5fps real capture rate).
+        let mut rec = Mp4Recorder::create(&temp, 64, 64, 24, 640).expect("create Mp4Recorder");
+        for i in 0..6u64 {
+            let img =
+                CapturedImage::new_filled(64, 64, [((i * 35) & 255) as u8, 130, 210, 255]).unwrap();
+            rec.push_frame(&img, Duration::from_millis(i * 200))
+                .expect("push VFR MP4 frame");
+        }
+        let frames = rec.finish().expect("finish VFR MP4");
+        assert_eq!(frames, 6);
+
+        let bytes = std::fs::read(&temp).expect("read VFR MP4");
+        let _ = std::fs::remove_file(&temp);
+        let dur_ms = parse_mvhd_duration_ms(&bytes).expect("parse mvhd box");
+        assert!(
+            (950..=1150).contains(&dur_ms),
+            "expected ~1041ms MP4 duration (1:1 real-time), got {dur_ms}ms"
+        );
     }
 }

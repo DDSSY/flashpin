@@ -4,6 +4,16 @@
 
 ---
 
+## [v2.1.4] - 2026-12-15
+
+### 优化与修复 (Improvements & Fixes)
+- **彻底修复区域录屏（MP4 / GIF）倍速快进与音画漂移**：
+  - 将录屏线程由“理论固定步长累加计时”切换为暂停感知的真实挂钟时间（`ActiveWallClock`）+ 截止时间节拍控制，无论采集与编码实际帧率如何波动，回放速度始终保持严格 `1.0x` 原速。
+  - `Mp4Recorder` 通过单帧缓冲按真实相邻帧间隔动态写入 Media Foundation `SetSampleDuration`，并将同尺寸帧改用 `Cow::Borrowed` 零拷贝提升吞吐；启动主循环前清空初始化预缓冲音频并按真实经过微秒同步 AAC 音轨。
+  - `GifRecorder` 新增 `push_frame_at` 与 `quantize_delay_ms`，按真实帧间隔写入并累计补偿 GIF89a `10ms` 分辨率取整误差。
+
+---
+
 ## [v2.1.3] - 2026-12-14
 
 ### 新增功能与优化 (Features & Improvements)
