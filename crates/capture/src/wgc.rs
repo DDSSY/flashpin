@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -408,19 +408,32 @@ pub fn capture_monitor_wgc(hmonitor_raw: isize, timeout_ms: u64) -> Result<Captu
     capture_monitor_wgc_ex(hmonitor_raw, timeout_ms, None)
 }
 
+type SharedStreamFrame = Arc<Mutex<Option<(u64, Arc<CapturedImage>)>>>;
+
 /// Continuous `FrameArrived`-driven WGC monitor capture stream with `DirtyRegions` incremental copy
 /// and direct GPU cropping into a compact staging texture for high-FPS screen recording.
 pub struct WgcStreamSession {
-    latest: Arc<Mutex<Option<CapturedImage>>>,
+    latest: SharedStreamFrame,
     stop: Arc<AtomicBool>,
     wake_tx: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WgcStreamSession {
-    /// Returns the most recent cropped `CapturedImage` produced by the WGC `FrameArrived` loop.
+    /// Returns a zero-copy `Arc` handle and monotonic sequence number for the most recent cropped frame.
+    pub fn latest_frame_arc(&self) -> Option<(u64, Arc<CapturedImage>)> {
+        self.latest
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(seq, img)| (*seq, Arc::clone(img))))
+    }
+
+    /// Returns a cloned copy of the most recent cropped `CapturedImage`.
     pub fn latest_frame(&self) -> Option<CapturedImage> {
-        self.latest.lock().ok().and_then(|g| g.clone())
+        self.latest
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, img)| (**img).clone()))
     }
 
     /// Signals the background WGC capture session to stop and closes its WinRT resources cleanly.
@@ -514,11 +527,26 @@ pub fn start_monitor_stream(
 
             let mut canvas_tex: Option<(u32, u32, ID3D11Texture2D)> = None;
             let mut crop_staging: Option<(u32, u32, ID3D11Texture2D)> = None;
+            let mut frame_seq: u64 = 0;
+            let mut last_processed: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let _ = wake_rx.recv_timeout(Duration::from_millis(80));
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
+                }
+
+                // Cap GPU readback to ~40 Hz on high-refresh monitors (120/144/240 Hz) without
+                // dropping a final screen change: wait remaining cooldown before draining newest.
+                if let Some(prev) = last_processed {
+                    let elapsed = prev.elapsed();
+                    let min_interval = Duration::from_millis(25);
+                    if elapsed < min_interval {
+                        std::thread::sleep(min_interval - elapsed);
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
                 }
 
                 // Drain to the freshest frame available in the pool.
@@ -541,8 +569,10 @@ pub fn start_monitor_stream(
                     &mut canvas_tex,
                     &mut crop_staging,
                 ) {
+                    frame_seq = frame_seq.wrapping_add(1).max(1);
+                    last_processed = Some(Instant::now());
                     if let Ok(mut guard) = latest_bg.lock() {
-                        *guard = Some(img);
+                        *guard = Some((frame_seq, Arc::new(img)));
                     }
                 }
                 let _ = frame.Close();

@@ -14,13 +14,19 @@ use capture::{
 use eframe::egui;
 use egui::{CornerRadius, Key, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, Rectangle, SelectObject,
     HBRUSH, PAINTSTRUCT, PS_SOLID,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
     VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
@@ -492,6 +498,61 @@ impl ActiveWallClock {
     }
 }
 
+struct HighResSleepTimer(Option<HANDLE>);
+
+impl HighResSleepTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                0x001F_0003,
+            )
+            .ok()
+        };
+        Self(handle)
+    }
+
+    fn sleep_for(&self, d: Duration) {
+        if d.is_zero() {
+            return;
+        }
+        if let Some(h) = self.0 {
+            let due_100ns = -((d.as_nanos() / 100).max(1) as i64);
+            let armed = unsafe { SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() };
+            if armed {
+                unsafe {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                }
+                return;
+            }
+        }
+        thread::sleep(d);
+    }
+}
+
+impl Drop for HighResSleepTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+enum EncodeMsg {
+    Frame {
+        frame: Arc<capture::CapturedImage>,
+        elapsed: Duration,
+        fallback_ms: u16,
+    },
+    Finish {
+        final_elapsed: Duration,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_record_worker(
     rect: Rect,
@@ -510,7 +571,7 @@ fn spawn_record_worker(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let init_fps = fps_target.load(Ordering::Acquire).clamp(5, 30);
-        let audio_capture = if format == RecordFormat::Mp4 && open_audio_stream {
+        let audio_capture = (format == RecordFormat::Mp4 && open_audio_stream).then(|| {
             let cap = AudioMixerCapture::start(
                 AudioCaptureConfig {
                     system_audio: system_audio.load(Ordering::Acquire),
@@ -524,41 +585,8 @@ fn spawn_record_worker(
             if let Ok(mut g) = shared.lock() {
                 g.status = format!("正在录制 MP4 (H.264) · {msg}");
             }
-            Some(cap)
-        } else {
-            None
-        };
-
-        let mut rec = match format {
-            RecordFormat::Gif => match GifRecorder::new(&save_path, 960) {
-                Ok(g) => RecorderSink::Gif(g),
-                Err(e) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.error = Some(format!("初始化 GIF 编码器失败: {e}"));
-                    }
-                    return;
-                }
-            },
-            RecordFormat::Mp4 => {
-                let aopts = audio_capture.as_ref().map(|_| Mp4AudioOptions::default());
-                match Mp4Recorder::create_with_audio(
-                    &save_path,
-                    rect.width as u32,
-                    rect.height as u32,
-                    init_fps,
-                    1920,
-                    aopts,
-                ) {
-                    Ok(m) => RecorderSink::Mp4(m),
-                    Err(e) => {
-                        if let Ok(mut g) = shared.lock() {
-                            g.error = Some(format!("初始化 MP4 编码器失败: {e}"));
-                        }
-                        return;
-                    }
-                }
-            }
-        };
+            Arc::new(cap)
+        });
 
         let wgc_stream: Option<WgcStreamSession> = enumerate_monitors()
             .ok()
@@ -568,19 +596,133 @@ fn spawn_record_worker(
                 start_monitor_stream(mon.hmonitor_raw, mon.rect, rect, hdr_nits).ok()
             });
 
-        // Discard any audio buffered during encoder/WGC stream initialization so audio aligns with frame 0.
-        if let Some(ref ac) = audio_capture {
-            let _ = ac.take_mixed_pcm_i16(AUDIO_SAMPLE_RATE as usize);
+        // Dedicated bounded encoder thread owns `IMFSinkWriter` (`!Send`) on one thread and keeps
+        // MF/GIF encoding latency from throttling screen capture.
+        let (enc_tx, enc_rx) = mpsc::sync_channel::<EncodeMsg>(4);
+        let (init_tx, init_rx) = mpsc::sync_channel::<bool>(1);
+        let shared_enc = Arc::clone(&shared);
+        let audio_enc = audio_capture.clone();
+        let save_path_enc = save_path.clone();
+        let enc_w = rect.width as u32;
+        let enc_h = rect.height as u32;
+        let enc_thread = thread::Builder::new()
+            .name("flashpin-rec-enc".into())
+            .spawn(move || {
+                let mut rec = match format {
+                    RecordFormat::Gif => match GifRecorder::new(&save_path_enc, 960) {
+                        Ok(g) => RecorderSink::Gif(g),
+                        Err(e) => {
+                            if let Ok(mut g) = shared_enc.lock() {
+                                g.error = Some(format!("初始化 GIF 编码器失败: {e}"));
+                            }
+                            let _ = init_tx.send(false);
+                            return;
+                        }
+                    },
+                    RecordFormat::Mp4 => {
+                        let aopts = audio_enc.as_ref().map(|_| Mp4AudioOptions::default());
+                        match Mp4Recorder::create_with_audio(
+                            &save_path_enc,
+                            enc_w,
+                            enc_h,
+                            init_fps,
+                            1920,
+                            aopts,
+                        ) {
+                            Ok(m) => RecorderSink::Mp4(m),
+                            Err(e) => {
+                                if let Ok(mut g) = shared_enc.lock() {
+                                    g.error = Some(format!("初始化 MP4 编码器失败: {e}"));
+                                }
+                                let _ = init_tx.send(false);
+                                return;
+                            }
+                        }
+                    }
+                };
+
+                // Discard pre-roll audio accumulated while initializing MF/WGC so audio aligns with frame 0.
+                if let Some(ref ac) = audio_enc {
+                    let _ = ac.take_mixed_pcm_i16(AUDIO_SAMPLE_RATE as usize);
+                }
+                let _ = init_tx.send(true);
+
+                let mut pushed_audio_samples = 0_u64;
+                let mut flush_audio_until = |mp4: &mut Mp4Recorder, target_elapsed: Duration| {
+                    if let Some(ref ac) = audio_enc {
+                        if mp4.has_audio_stream() {
+                            let target_samples =
+                                ((target_elapsed.as_micros() * AUDIO_SAMPLE_RATE as u128)
+                                    / 1_000_000) as u64;
+                            let need = target_samples.saturating_sub(pushed_audio_samples);
+                            if need > 0 {
+                                let pcm = ac.take_mixed_pcm_i16(need as usize);
+                                if mp4.push_audio_pcm(&pcm).is_ok() {
+                                    pushed_audio_samples += need;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                while let Ok(msg) = enc_rx.recv() {
+                    match msg {
+                        EncodeMsg::Frame {
+                            frame,
+                            elapsed,
+                            fallback_ms,
+                        } => {
+                            if rec.push_frame(&frame, fallback_ms, elapsed).is_ok() {
+                                if let RecorderSink::Mp4(mp4) = &mut rec {
+                                    flush_audio_until(mp4, elapsed);
+                                }
+                                if let Ok(mut g) = shared_enc.lock() {
+                                    g.frames = rec.frame_count();
+                                }
+                            }
+                        }
+                        EncodeMsg::Finish { final_elapsed } => {
+                            if let RecorderSink::Mp4(mp4) = &mut rec {
+                                flush_audio_until(mp4, final_elapsed);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                match rec.finish() {
+                    Ok(frames) => {
+                        if let Ok(mut g) = shared_enc.lock() {
+                            g.result_frames = Some(frames);
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = shared_enc.lock() {
+                            g.error = Some(format!("写入录屏文件失败: {e}"));
+                        }
+                    }
+                }
+            })
+            .expect("spawn recording encoder thread");
+
+        if !matches!(init_rx.recv(), Ok(true)) {
+            if let Some(s) = wgc_stream {
+                s.stop();
+            }
+            let _ = enc_thread.join();
+            return;
         }
 
+        let sleep_timer = HighResSleepTimer::new();
         let mut clock = ActiveWallClock::new(paused_flag.load(Ordering::Acquire));
         let mut next_deadline = Instant::now();
-        let mut pushed_audio_samples = 0_u64;
         let mut prev_lbutton = false;
         let mut prev_rbutton = false;
         let mut ripples: Vec<(Instant, Point, bool)> = Vec::new();
         let mut prev_pressed_vks: Vec<i32> = Vec::new();
         let mut last_keystroke: Option<(String, Instant)> = None;
+        let mut last_sent_seq: u64 = 0;
+        let mut last_sent_at: Option<Instant> = None;
         let origin = Point::new(rect.x, rect.y);
 
         while !stop_flag.load(Ordering::Acquire) {
@@ -621,57 +763,76 @@ fn spawn_record_worker(
             }
 
             if !paused {
-                let captured = wgc_stream
-                    .as_ref()
-                    .and_then(|s| s.latest_frame())
-                    .or_else(|| capture_rect(rect, CaptureBackend::Gdi).ok());
+                let needs_overlay =
+                    include_cursor || !ripples.is_empty() || last_keystroke.is_some();
+                let wgc_hit = wgc_stream.as_ref().and_then(|s| s.latest_frame_arc());
 
-                if let Some(mut frame) = captured {
-                    if include_cursor {
-                        composite_system_cursor(&mut frame, origin);
-                    }
-                    if !ripples.is_empty() {
-                        for &(t, pt, is_right) in &ripples {
-                            let prog = (t.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0);
-                            draw_click_ripple(&mut frame, origin, pt, prog, is_right);
-                        }
-                    }
-                    if let Some((ref label, t)) = last_keystroke {
-                        if t.elapsed() < Duration::from_millis(900) {
-                            draw_keystroke_hud(&mut frame, label);
+                let mut should_skip_static = false;
+                let frame_arc: Option<(u64, Arc<capture::CapturedImage>)> =
+                    if let Some((seq, arc_img)) = wgc_hit {
+                        let static_unchanged = seq == last_sent_seq
+                            && !needs_overlay
+                            && last_sent_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                        if static_unchanged {
+                            should_skip_static = true;
+                            None
+                        } else if needs_overlay {
+                            let mut owned = (*arc_img).clone();
+                            apply_recording_overlays(
+                                &mut owned,
+                                origin,
+                                include_cursor,
+                                &ripples,
+                                &mut last_keystroke,
+                            );
+                            Some((seq, Arc::new(owned)))
                         } else {
-                            last_keystroke = None;
+                            Some((seq, arc_img))
                         }
-                    }
-                    let active_elapsed = clock.elapsed();
-                    if rec.push_frame(&frame, fallback_ms, active_elapsed).is_ok() {
-                        let active_ms = active_elapsed.as_millis() as u64;
-                        if let (RecorderSink::Mp4(mp4), Some(ac)) = (&mut rec, &audio_capture) {
-                            if mp4.has_audio_stream() {
-                                let target_samples =
-                                    ((active_elapsed.as_micros() * AUDIO_SAMPLE_RATE as u128)
-                                        / 1_000_000) as u64;
-                                let need = target_samples.saturating_sub(pushed_audio_samples);
-                                if need > 0 {
-                                    let pcm = ac.take_mixed_pcm_i16(need as usize);
-                                    if mp4.push_audio_pcm(&pcm).is_ok() {
-                                        pushed_audio_samples += need;
-                                    }
+                    } else if let Ok(mut owned) = capture_rect(rect, CaptureBackend::Gdi) {
+                        if needs_overlay {
+                            apply_recording_overlays(
+                                &mut owned,
+                                origin,
+                                include_cursor,
+                                &ripples,
+                                &mut last_keystroke,
+                            );
+                        }
+                        Some((0, Arc::new(owned)))
+                    } else {
+                        None
+                    };
+
+                let active_elapsed = clock.elapsed();
+                if !should_skip_static {
+                    if let Some((seq, frame)) = frame_arc {
+                        match enc_tx.try_send(EncodeMsg::Frame {
+                            frame,
+                            elapsed: active_elapsed,
+                            fallback_ms,
+                        }) {
+                            Ok(()) => {
+                                if seq != 0 {
+                                    last_sent_seq = seq;
                                 }
+                                last_sent_at = Some(Instant::now());
                             }
-                        }
-                        if let Ok(mut g) = shared.lock() {
-                            g.frames = rec.frame_count();
-                            g.elapsed_ms = active_ms;
+                            Err(mpsc::TrySendError::Full(_)) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.elapsed_ms = active_elapsed.as_millis() as u64;
                 }
             }
 
             next_deadline += frame_step;
             let now = Instant::now();
             if now < next_deadline {
-                thread::sleep(next_deadline - now);
+                sleep_timer.sleep_for(next_deadline - now);
             } else {
                 // Capture/encoding fell behind target FPS; reset deadline without burst-catching up
                 // because timestamps already track real wall-clock `clock.elapsed()`.
@@ -682,20 +843,37 @@ fn spawn_record_worker(
         if let Some(s) = wgc_stream {
             s.stop();
         }
-
-        match rec.finish() {
-            Ok(frames) => {
-                if let Ok(mut g) = shared.lock() {
-                    g.result_frames = Some(frames);
-                }
-            }
-            Err(e) => {
-                if let Ok(mut g) = shared.lock() {
-                    g.error = Some(format!("写入录屏文件失败: {e}"));
-                }
-            }
-        }
+        clock.sync_paused(paused_flag.load(Ordering::Acquire));
+        let _ = enc_tx.send(EncodeMsg::Finish {
+            final_elapsed: clock.elapsed(),
+        });
+        let _ = enc_thread.join();
     })
+}
+
+fn apply_recording_overlays(
+    frame: &mut capture::CapturedImage,
+    origin: Point,
+    include_cursor: bool,
+    ripples: &[(Instant, Point, bool)],
+    last_keystroke: &mut Option<(String, Instant)>,
+) {
+    if include_cursor {
+        composite_system_cursor(frame, origin);
+    }
+    if !ripples.is_empty() {
+        for &(t, pt, is_right) in ripples {
+            let prog = (t.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0);
+            draw_click_ripple(frame, origin, pt, prog, is_right);
+        }
+    }
+    if let Some((ref label, t)) = last_keystroke {
+        if t.elapsed() < Duration::from_millis(900) {
+            draw_keystroke_hud(frame, label);
+        } else {
+            *last_keystroke = None;
+        }
+    }
 }
 
 impl RecordWindowApp {

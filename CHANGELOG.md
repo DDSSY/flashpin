@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.1.5] - 2026-12-16
+
+### 性能优化 (Performance)
+- **大幅提升区域录屏帧率与录制流畅度**：
+  - **采集与编码双线程流水线**：将 MP4 / GIF 编码器拆入独立的 `flashpin-rec-enc` 有界通道线程，抓屏与编码并行执行；静止画面且无鼠标/按键叠加时 200 ms 心跳复用，减少重复编码。
+  - **Media Foundation 原生 `NV12` 直通**：`Mp4Recorder` 优先以 `MFVideoFormat_NV12` + 低延迟模式（`MF_LOW_LATENCY`、`MF_SINK_WRITER_DISABLE_THROTTLING`）输入 H.264 编码器，配合单次遍历定点 BT.601 转换与缩放行缓存，消除 `RGB32` CPU 色彩转换与整图克隆开销（不支持时自动回退 `RGB32`）。
+  - **WGC 零拷贝共享帧与回读节流**：`WgcStreamSession` 通过 `Arc<CapturedImage>` 零拷贝传递最新帧，并对高刷屏回读加入 25 ms 冷却限频，降低 GPU 同步开销。
+  - **高精度帧间隔定时器与发布编译优化**：使用 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 替代易受 15.6 ms 时钟粒度影响的普通休眠，并在 `release-dist` 中为 `capture` 与 `image` crate 启用 `opt-level = 2`。
+
+---
+
 ## [v2.1.4] - 2026-12-15
 
 ### 优化与修复 (Improvements & Fixes)

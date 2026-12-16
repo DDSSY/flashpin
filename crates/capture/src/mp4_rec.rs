@@ -4,17 +4,18 @@ use std::time::Duration;
 
 use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MFSTARTUP_NOSOCKET, MF_LOW_LATENCY, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
 };
 
 use crate::{CaptureError, CapturedImage, Result};
@@ -42,10 +43,19 @@ impl Default for Mp4AudioOptions {
     }
 }
 
+struct Nv12ScaleCache {
+    src_w: u32,
+    src_h: u32,
+    x_byte_offsets: Vec<usize>,
+    y_rows: Vec<usize>,
+}
+
 /// Hardware/software H.264 MP4 encoder backed by Windows Media Foundation `IMFSinkWriter`.
 pub struct Mp4Recorder {
     sink_writer: IMFSinkWriter,
     stream_index: u32,
+    input_is_nv12: bool,
+    scale_cache: Option<Nv12ScaleCache>,
     audio_stream_index: Option<u32>,
     audio_sample_rate: u32,
     audio_channels: u16,
@@ -114,11 +124,13 @@ impl Mp4Recorder {
             }
         };
         match init_res {
-            Ok((sink_writer, stream_index, audio_stream_index)) => {
+            Ok((sink_writer, stream_index, input_is_nv12, audio_stream_index)) => {
                 let aopts = audio.unwrap_or_default();
                 Ok(Self {
                     sink_writer,
                     stream_index,
+                    input_is_nv12,
+                    scale_cache: None,
                     audio_stream_index,
                     audio_sample_rate: aopts.sample_rate,
                     audio_channels: aopts.channels,
@@ -141,17 +153,39 @@ impl Mp4Recorder {
         }
     }
 
+    unsafe fn build_video_input_type(
+        subtype: &GUID,
+        width: u32,
+        height: u32,
+        fps: u16,
+        default_stride: Option<u32>,
+    ) -> Result<IMFMediaType> {
+        let in_type: IMFMediaType = MFCreateMediaType()?;
+        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        in_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
+        in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps as u32, 1))?;
+        in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+        if let Some(stride) = default_stride {
+            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride);
+        }
+        Ok(in_type)
+    }
+
     unsafe fn init_writer(
         output_path: &std::path::Path,
         width: u32,
         height: u32,
         fps: u16,
         audio: Option<Mp4AudioOptions>,
-    ) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
+    ) -> Result<(IMFSinkWriter, u32, bool, Option<u32>)> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1)?;
+        MFCreateAttributes(&mut attrs, 3)?;
         if let Some(ref a) = attrs {
             let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+            let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
         }
 
         let wide_path: Vec<u16> = output_path
@@ -178,15 +212,19 @@ impl Mp4Recorder {
 
         let stream_index = sink_writer.AddStream(&out_type)?;
 
-        let in_type: IMFMediaType = MFCreateMediaType()?;
-        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
-        in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps as u32, 1))?;
-        in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-
-        sink_writer.SetInputMediaType(stream_index, &in_type, None)?;
+        let nv12_type =
+            Self::build_video_input_type(&MFVideoFormat_NV12, width, height, fps, Some(width))?;
+        let input_is_nv12 = if sink_writer
+            .SetInputMediaType(stream_index, &nv12_type, None)
+            .is_ok()
+        {
+            true
+        } else {
+            let rgb_type =
+                Self::build_video_input_type(&MFVideoFormat_RGB32, width, height, fps, None)?;
+            sink_writer.SetInputMediaType(stream_index, &rgb_type, None)?;
+            false
+        };
 
         let audio_stream_index = if let Some(aopts) = audio {
             let channels = aopts.channels.max(1) as u32;
@@ -223,7 +261,7 @@ impl Mp4Recorder {
         };
 
         sink_writer.BeginWriting()?;
-        Ok((sink_writer, stream_index, audio_stream_index))
+        Ok((sink_writer, stream_index, input_is_nv12, audio_stream_index))
     }
 
     pub fn has_audio_stream(&self) -> bool {
@@ -240,54 +278,126 @@ impl Mp4Recorder {
 
     /// Encodes one captured BGRA frame at timestamp `elapsed` into the MP4 H.264 stream.
     pub fn push_frame(&mut self, img: &CapturedImage, elapsed: Duration) -> Result<()> {
-        let fitted = self.fit_bgra(img)?;
-        let row_bytes = (self.width as usize) * 4;
-        let total_bytes = row_bytes * (self.height as usize);
-        let h_usize = self.height as usize;
+        if self.input_is_nv12 {
+            let w_usize = self.width as usize;
+            let h_usize = self.height as usize;
+            let total_bytes = (w_usize * h_usize * 3) / 2;
 
-        unsafe {
-            let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(total_bytes as u32)?;
-            let mut data_ptr: *mut u8 = std::ptr::null_mut();
-            buffer.Lock(&mut data_ptr, None, None)?;
-            if data_ptr.is_null() {
-                let _ = buffer.Unlock();
-                return Err(CaptureError::Other(
-                    "IMFMediaBuffer::Lock returned null".into(),
-                ));
+            unsafe {
+                let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(total_bytes as u32)?;
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                buffer.Lock(&mut data_ptr, None, None)?;
+                if data_ptr.is_null() {
+                    let _ = buffer.Unlock();
+                    return Err(CaptureError::Other(
+                        "IMFMediaBuffer::Lock returned null".into(),
+                    ));
+                }
+
+                let dst_slice = std::slice::from_raw_parts_mut(data_ptr, total_bytes);
+                self.fill_nv12_from_bgra(img, dst_slice);
+
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(total_bytes as u32)?;
+                self.submit_video_buffer(&buffer, elapsed)?;
             }
+        } else {
+            let fitted = self.fit_bgra(img)?;
+            let row_bytes = (self.width as usize) * 4;
+            let total_bytes = row_bytes * (self.height as usize);
+            let h_usize = self.height as usize;
 
-            // MFVideoFormat_RGB32 uses bottom-up DIB scanlines by default on Windows MFTs.
-            for row in 0..h_usize {
-                let src_row = h_usize - 1 - row;
-                let src = fitted.as_ptr().add(src_row * row_bytes);
-                let dst = data_ptr.add(row * row_bytes);
-                std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+            unsafe {
+                let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(total_bytes as u32)?;
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                buffer.Lock(&mut data_ptr, None, None)?;
+                if data_ptr.is_null() {
+                    let _ = buffer.Unlock();
+                    return Err(CaptureError::Other(
+                        "IMFMediaBuffer::Lock returned null".into(),
+                    ));
+                }
+
+                // MFVideoFormat_RGB32 uses bottom-up DIB scanlines by default on Windows MFTs.
+                for row in 0..h_usize {
+                    let src_row = h_usize - 1 - row;
+                    let src = fitted.as_ptr().add(src_row * row_bytes);
+                    let dst = data_ptr.add(row * row_bytes);
+                    std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+                }
+
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(total_bytes as u32)?;
+                self.submit_video_buffer(&buffer, elapsed)?;
             }
-
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(total_bytes as u32)?;
-
-            let sample: IMFSample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
-
-            let raw_time_100ns = (elapsed.as_nanos() / 100) as i64;
-            let sample_time_100ns =
-                if let Some((prev_sample, prev_time)) = self.pending_sample.take() {
-                    let cur_time = raw_time_100ns.max(prev_time + 10_000);
-                    let dur_100ns = (cur_time - prev_time).max(10_000);
-                    prev_sample.SetSampleDuration(dur_100ns)?;
-                    self.sink_writer
-                        .WriteSample(self.stream_index, &prev_sample)?;
-                    cur_time
-                } else {
-                    raw_time_100ns.max(0)
-                };
-            sample.SetSampleTime(sample_time_100ns)?;
-            self.pending_sample = Some((sample, sample_time_100ns));
         }
 
         self.frames += 1;
         Ok(())
+    }
+
+    unsafe fn submit_video_buffer(
+        &mut self,
+        buffer: &IMFMediaBuffer,
+        elapsed: Duration,
+    ) -> Result<()> {
+        let sample: IMFSample = MFCreateSample()?;
+        sample.AddBuffer(buffer)?;
+
+        let raw_time_100ns = (elapsed.as_nanos() / 100) as i64;
+        let sample_time_100ns = if let Some((prev_sample, prev_time)) = self.pending_sample.take() {
+            let cur_time = raw_time_100ns.max(prev_time + 10_000);
+            let dur_100ns = (cur_time - prev_time).max(10_000);
+            prev_sample.SetSampleDuration(dur_100ns)?;
+            self.sink_writer
+                .WriteSample(self.stream_index, &prev_sample)?;
+            cur_time
+        } else {
+            raw_time_100ns.max(0)
+        };
+        sample.SetSampleTime(sample_time_100ns)?;
+        self.pending_sample = Some((sample, sample_time_100ns));
+        Ok(())
+    }
+
+    fn fill_nv12_from_bgra(&mut self, img: &CapturedImage, dst_nv12: &mut [u8]) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (y_plane, uv_plane) = dst_nv12.split_at_mut(w * h);
+
+        if img.width == self.width && img.height == self.height {
+            write_nv12_direct(&img.bgra, w, h, y_plane, uv_plane);
+            return;
+        }
+
+        let need_rebuild = self
+            .scale_cache
+            .as_ref()
+            .is_none_or(|c| c.src_w != img.width || c.src_h != img.height);
+        if need_rebuild {
+            let src_w = img.width.max(1) as usize;
+            let src_h = img.height.max(1) as usize;
+            let x_byte_offsets = (0..w)
+                .map(|dx| ((dx * src_w) / w).min(src_w - 1) * 4)
+                .collect();
+            let y_rows = (0..h).map(|dy| ((dy * src_h) / h).min(src_h - 1)).collect();
+            self.scale_cache = Some(Nv12ScaleCache {
+                src_w: img.width,
+                src_h: img.height,
+                x_byte_offsets,
+                y_rows,
+            });
+        }
+        let cache = self.scale_cache.as_ref().unwrap();
+        write_nv12_scaled(
+            &img.bgra,
+            img.width as usize,
+            w,
+            h,
+            cache,
+            y_plane,
+            uv_plane,
+        );
     }
 
     /// Writes interleaved 16-bit little-endian PCM stereo audio frames into the AAC stream.
@@ -374,6 +484,115 @@ impl Drop for Mp4Recorder {
                 let _ = MFShutdown();
             }
             self.mf_started = false;
+        }
+    }
+}
+
+#[inline(always)]
+fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
+    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+}
+
+#[inline(always)]
+fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+    (u, v)
+}
+
+fn write_nv12_direct(src_bgra: &[u8], w: usize, h: usize, y_plane: &mut [u8], uv_plane: &mut [u8]) {
+    let stride = w * 4;
+    for y_pair in 0..(h / 2) {
+        let sy0 = y_pair * 2;
+        let src_row0 = &src_bgra[sy0 * stride..(sy0 + 1) * stride];
+        let src_row1 = &src_bgra[(sy0 + 1) * stride..(sy0 + 2) * stride];
+        let (y_top, y_rest) = y_plane[sy0 * w..].split_at_mut(w);
+        let y_bot = &mut y_rest[..w];
+        let uv_row = &mut uv_plane[y_pair * w..y_pair * w + w];
+
+        for x_pair in 0..(w / 2) {
+            let sx = x_pair * 8;
+            let b00 = src_row0[sx] as i32;
+            let g00 = src_row0[sx + 1] as i32;
+            let r00 = src_row0[sx + 2] as i32;
+            let b01 = src_row0[sx + 4] as i32;
+            let g01 = src_row0[sx + 5] as i32;
+            let r01 = src_row0[sx + 6] as i32;
+
+            let b10 = src_row1[sx] as i32;
+            let g10 = src_row1[sx + 1] as i32;
+            let r10 = src_row1[sx + 2] as i32;
+            let b11 = src_row1[sx + 4] as i32;
+            let g11 = src_row1[sx + 5] as i32;
+            let r11 = src_row1[sx + 6] as i32;
+
+            let dx = x_pair * 2;
+            y_top[dx] = rgb_to_y(r00, g00, b00);
+            y_top[dx + 1] = rgb_to_y(r01, g01, b01);
+            y_bot[dx] = rgb_to_y(r10, g10, b10);
+            y_bot[dx + 1] = rgb_to_y(r11, g11, b11);
+
+            let sr = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let sg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let sb = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let (u, v) = rgb_to_uv(sr, sg, sb);
+            uv_row[dx] = u;
+            uv_row[dx + 1] = v;
+        }
+    }
+}
+
+fn write_nv12_scaled(
+    src_bgra: &[u8],
+    src_w: usize,
+    dst_w: usize,
+    dst_h: usize,
+    cache: &Nv12ScaleCache,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) {
+    let src_stride = src_w * 4;
+    for y_pair in 0..(dst_h / 2) {
+        let dy0 = y_pair * 2;
+        let row0_off = cache.y_rows[dy0] * src_stride;
+        let row1_off = cache.y_rows[dy0 + 1] * src_stride;
+        let src_row0 = &src_bgra[row0_off..row0_off + src_stride];
+        let src_row1 = &src_bgra[row1_off..row1_off + src_stride];
+
+        let (y_top, y_rest) = y_plane[dy0 * dst_w..].split_at_mut(dst_w);
+        let y_bot = &mut y_rest[..dst_w];
+        let uv_row = &mut uv_plane[y_pair * dst_w..y_pair * dst_w + dst_w];
+
+        for x_pair in 0..(dst_w / 2) {
+            let dx = x_pair * 2;
+            let sx0 = cache.x_byte_offsets[dx];
+            let sx1 = cache.x_byte_offsets[dx + 1];
+
+            let b00 = src_row0[sx0] as i32;
+            let g00 = src_row0[sx0 + 1] as i32;
+            let r00 = src_row0[sx0 + 2] as i32;
+            let b01 = src_row0[sx1] as i32;
+            let g01 = src_row0[sx1 + 1] as i32;
+            let r01 = src_row0[sx1 + 2] as i32;
+
+            let b10 = src_row1[sx0] as i32;
+            let g10 = src_row1[sx0 + 1] as i32;
+            let r10 = src_row1[sx0 + 2] as i32;
+            let b11 = src_row1[sx1] as i32;
+            let g11 = src_row1[sx1 + 1] as i32;
+            let r11 = src_row1[sx1 + 2] as i32;
+
+            y_top[dx] = rgb_to_y(r00, g00, b00);
+            y_top[dx + 1] = rgb_to_y(r01, g01, b01);
+            y_bot[dx] = rgb_to_y(r10, g10, b10);
+            y_bot[dx + 1] = rgb_to_y(r11, g11, b11);
+
+            let sr = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let sg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let sb = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let (u, v) = rgb_to_uv(sr, sg, sb);
+            uv_row[dx] = u;
+            uv_row[dx + 1] = v;
         }
     }
 }
@@ -493,5 +712,16 @@ mod tests {
             (950..=1150).contains(&dur_ms),
             "expected ~1041ms MP4 duration (1:1 real-time), got {dur_ms}ms"
         );
+    }
+
+    #[test]
+    fn nv12_converter_encodes_expected_bt601_levels() {
+        // Pure white (255,255,255,255) in BGRA -> Y=235, U=128, V=128.
+        let src = vec![255u8; 4 * 4 * 4];
+        let mut y = vec![0u8; 16];
+        let mut uv = vec![0u8; 8];
+        write_nv12_direct(&src, 4, 4, &mut y, &mut uv);
+        assert!(y.iter().all(|&v| v == 235));
+        assert!(uv.iter().all(|&v| v == 128));
     }
 }
