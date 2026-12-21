@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -71,6 +71,7 @@ struct SharedScrollState {
     total_width: u32,
     total_height: u32,
     frame_count: usize,
+    last_added_rows: Option<u32>,
     status: String,
     final_image: Option<CapturedImage>,
 }
@@ -221,6 +222,8 @@ struct ScrollCaptureApp {
     auto_scroll: Arc<AtomicBool>,
     auto_scroll_reset: Arc<AtomicBool>,
     undo_req: Arc<AtomicBool>,
+    seam_adjust_req: Arc<AtomicI32>,
+    trim_tail_req: Arc<AtomicU32>,
     worker: Option<JoinHandle<()>>,
     _border_guard: ScrollBorderGuard,
 
@@ -248,6 +251,8 @@ pub fn run_scroll_capture_window(
     let auto_scroll = Arc::new(AtomicBool::new(options.auto_scroll_default));
     let auto_scroll_reset = Arc::new(AtomicBool::new(options.auto_scroll_default));
     let undo_req = Arc::new(AtomicBool::new(false));
+    let seam_adjust_req = Arc::new(AtomicI32::new(0));
+    let trim_tail_req = Arc::new(AtomicU32::new(0));
 
     let border_guard = ScrollBorderGuard::spawn(r);
 
@@ -257,6 +262,7 @@ pub fn run_scroll_capture_window(
         total_width: r.width.max(1) as u32,
         total_height: r.height.max(1) as u32,
         frame_count: 0,
+        last_added_rows: None,
         status: if options.auto_scroll_default {
             "自动滚屏中（移动鼠标 / 点击 / Esc 即停）".to_string()
         } else {
@@ -274,6 +280,8 @@ pub fn run_scroll_capture_window(
         Arc::clone(&auto_scroll),
         Arc::clone(&auto_scroll_reset),
         Arc::clone(&undo_req),
+        Arc::clone(&seam_adjust_req),
+        Arc::clone(&trim_tail_req),
     );
 
     let viewport = egui::ViewportBuilder::default()
@@ -301,6 +309,8 @@ pub fn run_scroll_capture_window(
         auto_scroll,
         auto_scroll_reset,
         undo_req,
+        seam_adjust_req,
+        trim_tail_req,
         worker,
         border_guard,
     ));
@@ -334,6 +344,8 @@ pub fn run_scroll_capture_window(
                 auto_scroll,
                 auto_scroll_reset,
                 undo_req,
+                seam_adjust_req,
+                trim_tail_req,
                 worker,
                 border_guard,
             ) = holder.take().expect("scroll app creator runs once");
@@ -349,6 +361,8 @@ pub fn run_scroll_capture_window(
                 auto_scroll,
                 auto_scroll_reset,
                 undo_req,
+                seam_adjust_req,
+                trim_tail_req,
                 worker: Some(worker),
                 _border_guard: border_guard,
                 prev_esc_down: true,
@@ -390,6 +404,7 @@ fn cursor_pos() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut pt).ok() }.map(|_| (pt.x, pt.y))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_scroll_worker(
     rect: Rect,
     direction: ScrollDirection,
@@ -398,6 +413,8 @@ fn spawn_scroll_worker(
     auto_scroll: Arc<AtomicBool>,
     auto_scroll_reset: Arc<AtomicBool>,
     undo_req: Arc<AtomicBool>,
+    seam_adjust_req: Arc<AtomicI32>,
+    trim_tail_req: Arc<AtomicU32>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let first = match capture_rect(rect, CaptureBackend::Gdi) {
@@ -425,6 +442,25 @@ fn spawn_scroll_worker(
                     publish_snapshot(&shared, &stitcher, Some("已撤销上一拼接帧".to_string()));
                 } else if let Ok(mut g) = shared.lock() {
                     g.status = "已回到初始首帧，无法继续撤销".to_string();
+                }
+            }
+            let seam_delta = seam_adjust_req.swap(0, Ordering::AcqRel);
+            if seam_delta != 0 {
+                if let Some((added, total)) = stitcher.adjust_last_seam(seam_delta) {
+                    publish_snapshot(
+                        &shared,
+                        &stitcher,
+                        Some(format!(
+                            "已微调接缝 {seam_delta:+}px（末段 {added}px，总长 {total}px）"
+                        )),
+                    );
+                }
+            }
+            let trim_rows = trim_tail_req.swap(0, Ordering::AcqRel);
+            if trim_rows > 0 {
+                let removed = stitcher.trim_tail_rows(trim_rows);
+                if removed > 0 {
+                    publish_snapshot(&shared, &stitcher, Some(format!("已裁剪末尾 {removed}px")));
                 }
             }
             let is_auto = auto_scroll.load(Ordering::Acquire);
@@ -555,6 +591,7 @@ fn publish_snapshot(
         g.total_width = full.width;
         g.total_height = full.height;
         g.frame_count = stitcher.frame_count();
+        g.last_added_rows = stitcher.last_added_rows();
         g.preview_rgba = Some(preview);
         g.preview_rev = g.preview_rev.wrapping_add(1);
         g.final_image = Some(full);
@@ -647,6 +684,7 @@ impl ScrollCaptureApp {
             g.preview_rgba = None;
             g.final_image = None;
             g.frame_count = 0;
+            g.last_added_rows = None;
             g.status = match next_dir {
                 ScrollDirection::Vertical => "已切换为竖向长截图（手动或自动向下滚动）".into(),
                 ScrollDirection::Horizontal => "已切换为横向长截图（手动或自动向右滚动）".into(),
@@ -660,6 +698,8 @@ impl ScrollCaptureApp {
             Arc::clone(&self.auto_scroll),
             Arc::clone(&self.auto_scroll_reset),
             Arc::clone(&self.undo_req),
+            Arc::clone(&self.seam_adjust_req),
+            Arc::clone(&self.trim_tail_req),
         ));
     }
     fn take_final_image(&self) -> Option<CapturedImage> {
@@ -784,7 +824,7 @@ impl eframe::App for ScrollCaptureApp {
             }
         }
 
-        let (total_w, total_h, frames, status, maybe_new_preview) = {
+        let (total_w, total_h, frames, last_added_rows, status, maybe_new_preview) = {
             if let Ok(g) = self.shared.lock() {
                 let need_upload = self
                     .preview_tex
@@ -799,11 +839,12 @@ impl eframe::App for ScrollCaptureApp {
                     g.total_width,
                     g.total_height,
                     g.frame_count,
+                    g.last_added_rows,
                     g.status.clone(),
                     prev,
                 )
             } else {
-                (0, 0, 0, String::new(), None)
+                (0, 0, 0, None, String::new(), None)
             }
         };
 
@@ -889,6 +930,52 @@ impl eframe::App for ScrollCaptureApp {
                 });
                 if let Some(dir) = switch_dir_req {
                     self.switch_direction(dir);
+                }
+                if frames > 1 {
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let seam_lbl = match last_added_rows {
+                            Some(n) => format!("接缝({n}px):"),
+                            None => "接缝:".to_string(),
+                        };
+                        ui.label(
+                            RichText::new(seam_lbl)
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        if theme::segmented_chip(ui, "-8", false, true)
+                            .on_hover_text("将上一拼接段末尾回缩 8 px")
+                            .clicked()
+                        {
+                            self.seam_adjust_req.fetch_add(-8, Ordering::AcqRel);
+                        }
+                        if theme::segmented_chip(ui, "-2", false, true)
+                            .on_hover_text("将上一拼接段末尾回缩 2 px")
+                            .clicked()
+                        {
+                            self.seam_adjust_req.fetch_add(-2, Ordering::AcqRel);
+                        }
+                        if theme::segmented_chip(ui, "+2", false, true)
+                            .on_hover_text("将上一拼接段末尾扩展 2 px")
+                            .clicked()
+                        {
+                            self.seam_adjust_req.fetch_add(2, Ordering::AcqRel);
+                        }
+                        if theme::segmented_chip(ui, "+8", false, true)
+                            .on_hover_text("将上一拼接段末尾扩展 8 px")
+                            .clicked()
+                        {
+                            self.seam_adjust_req.fetch_add(8, Ordering::AcqRel);
+                        }
+                        theme::vertical_divider(ui, 14.0);
+                        if theme::segmented_chip(ui, "裁底16", false, true)
+                            .on_hover_text("直接裁剪当前长图末尾 16 px（去除底部漂浮干扰）")
+                            .clicked()
+                        {
+                            self.trim_tail_req.fetch_add(16, Ordering::AcqRel);
+                        }
+                    });
                 }
             });
 

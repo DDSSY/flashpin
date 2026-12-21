@@ -22,6 +22,9 @@ struct StitchSnapshot {
     footer_bgra: Vec<u8>,
     prev_frame: CapturedImage,
     frame_count: usize,
+    added_rows: usize,
+    moving_bottom: usize,
+    trim_rows: usize,
 }
 
 /// Pure-Rust vertical & horizontal frame stitcher for scrolling long screenshots.
@@ -77,6 +80,11 @@ impl ScrollStitcher {
         !self.undo_history.is_empty()
     }
 
+    /// Returns the row (or column when horizontal) extent appended by the most recent stitch.
+    pub fn last_added_rows(&self) -> Option<u32> {
+        self.undo_history.last().map(|s| s.added_rows as u32)
+    }
+
     /// Reverts the most recent successfully stitched frame, returning `true` if reverted.
     pub fn undo_last_frame(&mut self) -> bool {
         let Some(snap) = self.undo_history.pop() else {
@@ -87,6 +95,66 @@ impl ScrollStitcher {
         self.prev_frame = snap.prev_frame;
         self.frame_count = snap.frame_count;
         true
+    }
+
+    /// Fine-tunes the seam overlap of the most recent stitched segment by `delta_rows`
+    /// (positive expands the appended segment downward/rightward; negative trims overlap).
+    /// Returns `Some((new_added_rows, new_total_extent))` when adjusted.
+    pub fn adjust_last_seam(&mut self, delta_rows: i32) -> Option<(u32, u32)> {
+        if delta_rows == 0 {
+            return self
+                .last_added_rows()
+                .map(|a| (a, self.total_axis_extent()));
+        }
+        let row_bytes = (self.width as usize).saturating_mul(4);
+        if row_bytes == 0 {
+            return None;
+        }
+        let max_height = self.max_height as usize;
+        let footer_rows = self.footer_bgra.len() / row_bytes;
+        let snap = self.undo_history.last_mut()?;
+
+        let base_rows = (snap.body_len / row_bytes).saturating_sub(snap.trim_rows);
+        let max_by_frame = snap.moving_bottom;
+        let max_by_height = max_height.saturating_sub(base_rows + footer_rows);
+        let max_added = max_by_frame.min(max_by_height).max(1);
+        let next_added =
+            (snap.added_rows as i64 + delta_rows as i64).clamp(1, max_added as i64) as usize;
+        if next_added == snap.added_rows {
+            return None;
+        }
+
+        let base_bytes = base_rows * row_bytes;
+        self.body_bgra.truncate(base_bytes);
+        let append_start = (snap.moving_bottom - next_added) * row_bytes;
+        let append_end = snap.moving_bottom * row_bytes;
+        if append_end <= self.prev_frame.bgra.len() {
+            self.body_bgra
+                .extend_from_slice(&self.prev_frame.bgra[append_start..append_end]);
+            snap.added_rows = next_added;
+            return Some((next_added as u32, self.total_axis_extent()));
+        }
+        None
+    }
+
+    /// Trims `rows` pixels off the tail of the stitched body (never shrinking below 32 px).
+    /// Returns the actual number of rows removed.
+    pub fn trim_tail_rows(&mut self, rows: u32) -> u32 {
+        let row_bytes = (self.width as usize).saturating_mul(4);
+        if row_bytes == 0 || rows == 0 {
+            return 0;
+        }
+        let cur_rows = self.body_bgra.len() / row_bytes;
+        let min_rows = 32usize.min(cur_rows);
+        let remove = (rows as usize).min(cur_rows.saturating_sub(min_rows));
+        if remove == 0 {
+            return 0;
+        }
+        self.body_bgra.truncate((cur_rows - remove) * row_bytes);
+        if let Some(last) = self.undo_history.last_mut() {
+            last.added_rows = last.added_rows.saturating_sub(remove);
+        }
+        remove as u32
     }
 
     pub fn frame_count(&self) -> usize {
@@ -249,6 +317,9 @@ impl ScrollStitcher {
             footer_bgra: self.footer_bgra.clone(),
             prev_frame: self.prev_frame.clone(),
             frame_count: self.frame_count,
+            added_rows: best_dy,
+            moving_bottom,
+            trim_rows,
         });
 
         if trim_rows > 0 {
@@ -653,5 +724,36 @@ mod tests {
             }
         );
         assert_eq!(stitcher.total_height(), 240);
+    }
+
+    #[test]
+    fn adjusts_last_seam_and_trims_tail_rows() {
+        let full = make_textured_canvas(200, 300);
+        let f1 = full.crop(Rect::new(0, 0, 200, 140)).unwrap();
+        let f2 = full.crop(Rect::new(0, 60, 200, 140)).unwrap();
+
+        let mut stitcher = ScrollStitcher::new(f1);
+        assert_eq!(stitcher.last_added_rows(), None);
+        assert_eq!(
+            stitcher.push_frame(f2),
+            StitchOutcome::Stitched {
+                added_rows: 60,
+                total_height: 200
+            }
+        );
+        assert_eq!(stitcher.last_added_rows(), Some(60));
+
+        // Trim 6 rows off the last seam overlap.
+        assert_eq!(stitcher.adjust_last_seam(-6), Some((54, 194)));
+        assert_eq!(stitcher.total_height(), 194);
+        assert_eq!(stitcher.last_added_rows(), Some(54));
+
+        // Expand back by 10 rows.
+        assert_eq!(stitcher.adjust_last_seam(10), Some((64, 204)));
+        assert_eq!(stitcher.total_height(), 204);
+
+        // Trim 12 rows directly from tail.
+        assert_eq!(stitcher.trim_tail_rows(12), 12);
+        assert_eq!(stitcher.total_height(), 192);
     }
 }

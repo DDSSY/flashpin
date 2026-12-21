@@ -50,6 +50,20 @@ struct Nv12ScaleCache {
     y_rows: Vec<usize>,
 }
 
+/// Computes the even-pixel target encoding dimensions for `Mp4Recorder` and GPU NV12 scaling.
+pub fn mp4_target_dimensions(src_width: u32, src_height: u32, max_width: u32) -> (u32, u32) {
+    let (scaled_w, scaled_h) = if max_width > 0 && src_width > max_width {
+        let ratio = max_width as f32 / src_width as f32;
+        (
+            max_width,
+            ((src_height as f32 * ratio).round() as u32).max(16),
+        )
+    } else {
+        (src_width, src_height)
+    };
+    ((scaled_w & !1).max(16), (scaled_h & !1).max(16))
+}
+
 /// Hardware/software H.264 MP4 encoder backed by Windows Media Foundation `IMFSinkWriter`.
 pub struct Mp4Recorder {
     sink_writer: IMFSinkWriter,
@@ -95,17 +109,7 @@ impl Mp4Recorder {
             std::fs::create_dir_all(parent)?;
         }
 
-        let (scaled_w, scaled_h) = if max_width > 0 && src_width > max_width {
-            let ratio = max_width as f32 / src_width as f32;
-            (
-                max_width,
-                ((src_height as f32 * ratio).round() as u32).max(16),
-            )
-        } else {
-            (src_width, src_height)
-        };
-        let width = (scaled_w & !1).max(16);
-        let height = (scaled_h & !1).max(16);
+        let (width, height) = mp4_target_dimensions(src_width, src_height, max_width);
         let fps = fps.clamp(5, 60);
 
         unsafe {
@@ -268,12 +272,68 @@ impl Mp4Recorder {
         self.audio_stream_index.is_some()
     }
 
+    pub fn is_nv12_input(&self) -> bool {
+        self.input_is_nv12
+    }
+
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames
     }
 
     pub fn output_path(&self) -> &std::path::Path {
         &self.output_path
+    }
+
+    /// Writes a pre-converted, tightly-packed GPU `NV12` frame directly into Media Foundation
+    /// with zero CPU color conversion and zero CPU scaling.
+    pub fn push_nv12_frame(
+        &mut self,
+        nv12_data: &[u8],
+        width: u32,
+        height: u32,
+        elapsed: Duration,
+    ) -> Result<()> {
+        if !self.input_is_nv12 {
+            return Err(CaptureError::Other(
+                "Mp4Recorder is using RGB32 fallback, not NV12".into(),
+            ));
+        }
+        if width != self.width || height != self.height {
+            return Err(CaptureError::Other(format!(
+                "NV12 frame size {width}x{height} does not match recorder {}x{}",
+                self.width, self.height
+            )));
+        }
+        let expected_bytes = ((self.width as usize) * (self.height as usize) * 3) / 2;
+        if nv12_data.len() != expected_bytes {
+            return Err(CaptureError::Other(format!(
+                "NV12 buffer length {} != expected {expected_bytes}",
+                nv12_data.len()
+            )));
+        }
+
+        unsafe {
+            let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(expected_bytes as u32)?;
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            buffer.Lock(&mut data_ptr, None, None)?;
+            if data_ptr.is_null() {
+                let _ = buffer.Unlock();
+                return Err(CaptureError::Other(
+                    "IMFMediaBuffer::Lock returned null".into(),
+                ));
+            }
+            std::ptr::copy_nonoverlapping(nv12_data.as_ptr(), data_ptr, expected_bytes);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(expected_bytes as u32)?;
+            self.submit_video_buffer(&buffer, elapsed)?;
+        }
+
+        self.frames += 1;
+        Ok(())
     }
 
     /// Encodes one captured BGRA frame at timestamp `elapsed` into the MP4 H.264 stream.

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use capture::{
     capture_rect, composite_system_cursor, draw_click_ripple, draw_keystroke_hud,
-    enumerate_monitors, start_monitor_stream, AudioCaptureConfig, AudioMixerCapture,
-    CaptureBackend, GifRecorder, Mp4AudioOptions, Mp4Recorder, Point, Rect, WgcStreamSession,
-    AUDIO_SAMPLE_RATE,
+    enumerate_monitors, mp4_target_dimensions, start_monitor_stream_nv12, AudioCaptureConfig,
+    AudioMixerCapture, CaptureBackend, GifRecorder, Mp4AudioOptions, Mp4Recorder, Point, Rect,
+    StreamFramePayload, WgcStreamSession, AUDIO_SAMPLE_RATE,
 };
 use eframe::egui;
 use egui::{CornerRadius, Key, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
@@ -81,6 +81,8 @@ pub struct RecordWindowOptions {
 
 struct SharedRecordState {
     frames: usize,
+    current_fps: f32,
+    gpu_nv12_active: bool,
     elapsed_ms: u64,
     status: String,
     result_frames: Option<usize>,
@@ -239,6 +241,7 @@ struct RecordWindowApp {
     system_audio_flag: Arc<AtomicBool>,
     microphone_flag: Arc<AtomicBool>,
     audio_stream_opened: bool,
+    countdown_ends_at: Option<Instant>,
     worker: Option<JoinHandle<()>>,
     _border_guard: RecordBorderGuard,
     on_pick_save_path: Option<PickSavePathFn>,
@@ -251,9 +254,9 @@ struct RecordWindowApp {
 /// Launches the compact always-on-top GIF/MP4 screen recording controller outside `capture_rect`.
 pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordFinishAction> {
     let win_w = if options.format == RecordFormat::Mp4 {
-        656.0_f32
+        732.0_f32
     } else {
-        548.0_f32
+        620.0_f32
     };
     let win_h = 52.0_f32;
     let desk = options.desktop_rect;
@@ -286,6 +289,8 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
 
     let shared = Arc::new(Mutex::new(SharedRecordState {
         frames: 0,
+        current_fps: 0.0,
+        gpu_nv12_active: false,
         elapsed_ms: 0,
         status: status_lbl,
         result_frames: None,
@@ -405,6 +410,7 @@ pub fn run_record_window(options: RecordWindowOptions) -> anyhow::Result<RecordF
                 system_audio_flag,
                 microphone_flag,
                 audio_stream_opened,
+                countdown_ends_at: None,
                 worker: Some(worker),
                 _border_guard: border_guard,
                 on_pick_save_path,
@@ -443,15 +449,26 @@ enum RecorderSink {
 }
 
 impl RecorderSink {
-    fn push_frame(
+    fn push_payload(
         &mut self,
-        img: &capture::CapturedImage,
+        payload: &StreamFramePayload,
         fallback_frame_ms: u16,
         elapsed: Duration,
-    ) -> capture::Result<()> {
-        match self {
-            Self::Gif(g) => g.push_frame_at(img, elapsed, fallback_frame_ms),
-            Self::Mp4(m) => m.push_frame(img, elapsed),
+    ) -> capture::Result<bool> {
+        match (self, payload) {
+            (Self::Gif(g), StreamFramePayload::Bgra(img)) => {
+                g.push_frame_at(img, elapsed, fallback_frame_ms)?;
+                Ok(false)
+            }
+            (Self::Mp4(m), StreamFramePayload::Bgra(img)) => {
+                m.push_frame(img, elapsed)?;
+                Ok(false)
+            }
+            (Self::Mp4(m), StreamFramePayload::Nv12(nv12)) => {
+                m.push_nv12_frame(&nv12.data, nv12.width, nv12.height, elapsed)?;
+                Ok(true)
+            }
+            (Self::Gif(_), StreamFramePayload::Nv12(_)) => Ok(false),
         }
     }
 
@@ -544,7 +561,7 @@ impl Drop for HighResSleepTimer {
 
 enum EncodeMsg {
     Frame {
-        frame: Arc<capture::CapturedImage>,
+        payload: StreamFramePayload,
         elapsed: Duration,
         fallback_ms: u16,
     },
@@ -588,12 +605,29 @@ fn spawn_record_worker(
             Arc::new(cap)
         });
 
+        let enc_w = rect.width as u32;
+        let enc_h = rect.height as u32;
+        let nv12_target =
+            (format == RecordFormat::Mp4).then(|| mp4_target_dimensions(enc_w, enc_h, 1920));
+        let initial_wants_nv12 = format == RecordFormat::Mp4
+            && !include_cursor
+            && !highlight_clicks.load(Ordering::Acquire)
+            && !show_keystrokes.load(Ordering::Acquire);
+
         let wgc_stream: Option<WgcStreamSession> = enumerate_monitors()
             .ok()
             .and_then(|mons| mons.into_iter().find(|m| m.rect.contains_rect(rect)))
             .and_then(|mon| {
                 let hdr_nits = mon.hdr_enabled.then_some(mon.sdr_white_nits.max(80) as f32);
-                start_monitor_stream(mon.hmonitor_raw, mon.rect, rect, hdr_nits).ok()
+                start_monitor_stream_nv12(
+                    mon.hmonitor_raw,
+                    mon.rect,
+                    rect,
+                    hdr_nits,
+                    nv12_target,
+                    initial_wants_nv12,
+                )
+                .ok()
             });
 
         // Dedicated bounded encoder thread owns `IMFSinkWriter` (`!Send`) on one thread and keeps
@@ -603,8 +637,6 @@ fn spawn_record_worker(
         let shared_enc = Arc::clone(&shared);
         let audio_enc = audio_capture.clone();
         let save_path_enc = save_path.clone();
-        let enc_w = rect.width as u32;
-        let enc_h = rect.height as u32;
         let enc_thread = thread::Builder::new()
             .name("flashpin-rec-enc".into())
             .spawn(move || {
@@ -665,19 +697,39 @@ fn spawn_record_worker(
                     }
                 };
 
+                let mut fps_win_start = Instant::now();
+                let mut fps_win_frames = 0usize;
+                let mut ema_fps = 0.0_f32;
+
                 while let Ok(msg) = enc_rx.recv() {
                     match msg {
                         EncodeMsg::Frame {
-                            frame,
+                            payload,
                             elapsed,
                             fallback_ms,
                         } => {
-                            if rec.push_frame(&frame, fallback_ms, elapsed).is_ok() {
+                            if let Ok(used_gpu_nv12) =
+                                rec.push_payload(&payload, fallback_ms, elapsed)
+                            {
                                 if let RecorderSink::Mp4(mp4) = &mut rec {
                                     flush_audio_until(mp4, elapsed);
                                 }
+                                fps_win_frames += 1;
+                                let win_dt = fps_win_start.elapsed().as_secs_f32();
+                                if win_dt >= 0.45 {
+                                    let inst_fps = fps_win_frames as f32 / win_dt.max(0.001);
+                                    ema_fps = if ema_fps <= 0.0 {
+                                        inst_fps
+                                    } else {
+                                        ema_fps * 0.6 + inst_fps * 0.4
+                                    };
+                                    fps_win_start = Instant::now();
+                                    fps_win_frames = 0;
+                                }
                                 if let Ok(mut g) = shared_enc.lock() {
                                     g.frames = rec.frame_count();
+                                    g.current_fps = ema_fps;
+                                    g.gpu_nv12_active = used_gpu_nv12;
                                 }
                             }
                         }
@@ -765,11 +817,28 @@ fn spawn_record_worker(
             if !paused {
                 let needs_overlay =
                     include_cursor || !ripples.is_empty() || last_keystroke.is_some();
-                let wgc_hit = wgc_stream.as_ref().and_then(|s| s.latest_frame_arc());
+                if let Some(ref s) = wgc_stream {
+                    s.set_prefer_gpu_nv12(format == RecordFormat::Mp4 && !needs_overlay);
+                }
+                let wgc_hit = wgc_stream.as_ref().and_then(|s| s.latest_payload());
 
                 let mut should_skip_static = false;
-                let frame_arc: Option<(u64, Arc<capture::CapturedImage>)> =
-                    if let Some((seq, arc_img)) = wgc_hit {
+                let frame_msg: Option<(u64, StreamFramePayload)> = match wgc_hit {
+                    Some((seq, StreamFramePayload::Nv12(nv12))) => {
+                        let static_unchanged = seq == last_sent_seq
+                            && !needs_overlay
+                            && last_sent_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                        if static_unchanged {
+                            should_skip_static = true;
+                            None
+                        } else if !needs_overlay {
+                            Some((seq, StreamFramePayload::Nv12(nv12)))
+                        } else {
+                            None
+                        }
+                    }
+                    Some((seq, StreamFramePayload::Bgra(arc_img))) => {
                         let static_unchanged = seq == last_sent_seq
                             && !needs_overlay
                             && last_sent_at
@@ -786,30 +855,34 @@ fn spawn_record_worker(
                                 &ripples,
                                 &mut last_keystroke,
                             );
-                            Some((seq, Arc::new(owned)))
+                            Some((seq, StreamFramePayload::Bgra(Arc::new(owned))))
                         } else {
-                            Some((seq, arc_img))
+                            Some((seq, StreamFramePayload::Bgra(arc_img)))
                         }
-                    } else if let Ok(mut owned) = capture_rect(rect, CaptureBackend::Gdi) {
-                        if needs_overlay {
-                            apply_recording_overlays(
-                                &mut owned,
-                                origin,
-                                include_cursor,
-                                &ripples,
-                                &mut last_keystroke,
-                            );
+                    }
+                    None => {
+                        if let Ok(mut owned) = capture_rect(rect, CaptureBackend::Gdi) {
+                            if needs_overlay {
+                                apply_recording_overlays(
+                                    &mut owned,
+                                    origin,
+                                    include_cursor,
+                                    &ripples,
+                                    &mut last_keystroke,
+                                );
+                            }
+                            Some((0, StreamFramePayload::Bgra(Arc::new(owned))))
+                        } else {
+                            None
                         }
-                        Some((0, Arc::new(owned)))
-                    } else {
-                        None
-                    };
+                    }
+                };
 
                 let active_elapsed = clock.elapsed();
                 if !should_skip_static {
-                    if let Some((seq, frame)) = frame_arc {
+                    if let Some((seq, payload)) = frame_msg {
                         match enc_tx.try_send(EncodeMsg::Frame {
-                            frame,
+                            payload,
                             elapsed: active_elapsed,
                             fallback_ms,
                         }) {
@@ -947,9 +1020,9 @@ impl eframe::App for RecordWindowApp {
             self.positioned = true;
             let ppp = ctx.pixels_per_point().max(1.0);
             let logical_w = if self.format == RecordFormat::Mp4 {
-                656.0
+                732.0
             } else {
-                548.0
+                620.0
             };
             let phys_w = (logical_w * ppp).round() as i32;
             let phys_h = (52.0 * ppp).round() as i32;
@@ -995,10 +1068,32 @@ impl eframe::App for RecordWindowApp {
             return;
         }
 
-        let (frames, elapsed_ms, status, err) = if let Ok(g) = self.shared.lock() {
-            (g.frames, g.elapsed_ms, g.status.clone(), g.error.clone())
+        let (frames, current_fps, gpu_nv12_active, elapsed_ms, status, err) =
+            if let Ok(g) = self.shared.lock() {
+                (
+                    g.frames,
+                    g.current_fps,
+                    g.gpu_nv12_active,
+                    g.elapsed_ms,
+                    g.status.clone(),
+                    g.error.clone(),
+                )
+            } else {
+                (0, 0.0, false, 0, String::new(), None)
+            };
+
+        let mut restart_after_countdown = false;
+        let countdown_secs = if let Some(deadline) = self.countdown_ends_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.countdown_ends_at = None;
+                restart_after_countdown = true;
+                None
+            } else {
+                Some(((deadline - now).as_secs_f32()).ceil() as u64)
+            }
         } else {
-            (0, 0, String::new(), None)
+            None
         };
 
         let mut finish_req: Option<bool> = None;
@@ -1018,7 +1113,7 @@ impl eframe::App for RecordWindowApp {
             .stroke(Stroke::new(1.0, theme::BORDER_FLOAT))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                let mut switch_fmt_req = None;
+                let mut switch_fmt_req = restart_after_countdown.then_some(self.format);
                 let mut restart_for_audio = false;
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1040,19 +1135,23 @@ impl eframe::App for RecordWindowApp {
                     }
                     ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
 
-                    // MM:SS.d 等宽计时器
-                    let total_tenths = elapsed_ms / 100;
-                    let mins = total_tenths / 600;
-                    let secs_rem = (total_tenths % 600) / 10;
-                    let tenths = total_tenths % 10;
-                    let timer_text = format!("{mins:02}:{secs_rem:02}.{tenths}");
+                    // MM:SS.d 等宽计时器（倒计时期间显示 3 / 2 / 1）
+                    let timer_text = if let Some(sec) = countdown_secs {
+                        format!("准备 {sec}s")
+                    } else {
+                        let total_tenths = elapsed_ms / 100;
+                        let mins = total_tenths / 600;
+                        let secs_rem = (total_tenths % 600) / 10;
+                        let tenths = total_tenths % 10;
+                        format!("{mins:02}:{secs_rem:02}.{tenths}")
+                    };
                     let timer_resp = ui.add(
                         egui::Label::new(
                             RichText::new(timer_text)
                                 .monospace()
                                 .size(13.5)
                                 .strong()
-                                .color(if paused {
+                                .color(if paused || countdown_secs.is_some() {
                                     theme::WARNING
                                 } else {
                                     theme::TEXT_PRIMARY
@@ -1067,14 +1166,28 @@ impl eframe::App for RecordWindowApp {
                     if let Some(e) = &err {
                         let _ = timer_resp.on_hover_text(e);
                     } else if !status.is_empty() {
+                        let path_note = if self.format == RecordFormat::Mp4 {
+                            if gpu_nv12_active {
+                                " · GPU NV12"
+                            } else {
+                                " · CPU NV12"
+                            }
+                        } else {
+                            " · 脏矩形 GIF"
+                        };
                         let _ = timer_resp.on_hover_text(format!(
-                            "{}×{} · {frames} 帧\n{status}\n拖动胶囊可移动位置",
+                            "{}×{} · {frames} 帧{path_note}\n{status}\n拖动胶囊可移动位置",
                             self.capture_rect.width, self.capture_rect.height
                         ));
                     }
 
+                    let stats_text = if current_fps >= 1.0 && countdown_secs.is_none() {
+                        format!("{frames}f · {:.0}fps", current_fps)
+                    } else {
+                        format!("{frames}f")
+                    };
                     ui.label(
-                        RichText::new(format!("{frames}f"))
+                        RichText::new(stats_text)
                             .monospace()
                             .size(11.0)
                             .color(theme::TEXT_SECONDARY),
@@ -1103,6 +1216,19 @@ impl eframe::App for RecordWindowApp {
                             RecordFormat::Gif => RecordFormat::Mp4,
                             RecordFormat::Mp4 => RecordFormat::Gif,
                         });
+                    }
+
+                    if theme::segmented_chip(ui, "3s", countdown_secs.is_some(), true)
+                        .on_hover_text("3 秒倒计时后从头重新录制（方便提前切回目标窗口）")
+                        .clicked()
+                    {
+                        if countdown_secs.is_some() {
+                            self.countdown_ends_at = None;
+                            self.paused_flag.store(false, Ordering::Release);
+                        } else {
+                            self.paused_flag.store(true, Ordering::Release);
+                            self.countdown_ends_at = Some(Instant::now() + Duration::from_secs(3));
+                        }
                     }
 
                     // 帧率切换胶囊
@@ -1238,8 +1364,11 @@ impl eframe::App for RecordWindowApp {
                             || self.microphone_flag.load(Ordering::Acquire));
                     self.positioned = false;
                     self.stop_flag = Arc::new(AtomicBool::new(false));
+                    self.paused_flag.store(false, Ordering::Release);
                     if let Ok(mut g) = self.shared.lock() {
                         g.frames = 0;
+                        g.current_fps = 0.0;
+                        g.gpu_nv12_active = false;
                         g.elapsed_ms = 0;
                         g.result_frames = None;
                         g.error = None;

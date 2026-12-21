@@ -408,32 +408,52 @@ pub fn capture_monitor_wgc(hmonitor_raw: isize, timeout_ms: u64) -> Result<Captu
     capture_monitor_wgc_ex(hmonitor_raw, timeout_ms, None)
 }
 
-type SharedStreamFrame = Arc<Mutex<Option<(u64, Arc<CapturedImage>)>>>;
+/// Zero-copy frame emitted by [`WgcStreamSession`].
+#[derive(Clone)]
+pub enum StreamFramePayload {
+    /// CPU-readable BGRA8 image (used when software overlays or GIF recording are active).
+    Bgra(Arc<CapturedImage>),
+    /// GPU-converted tightly-packed NV12 frame (62.5% smaller PCIe readback, zero CPU color convert).
+    Nv12(Arc<crate::Nv12Frame>),
+}
+
+type SharedStreamFrame = Arc<Mutex<Option<(u64, StreamFramePayload)>>>;
 
 /// Continuous `FrameArrived`-driven WGC monitor capture stream with `DirtyRegions` incremental copy
-/// and direct GPU cropping into a compact staging texture for high-FPS screen recording.
+/// and direct GPU cropping / optional `ID3D11VideoProcessor` BGRA->NV12 conversion.
 pub struct WgcStreamSession {
     latest: SharedStreamFrame,
+    want_nv12: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     wake_tx: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WgcStreamSession {
-    /// Returns a zero-copy `Arc` handle and monotonic sequence number for the most recent cropped frame.
-    pub fn latest_frame_arc(&self) -> Option<(u64, Arc<CapturedImage>)> {
+    /// Switches dynamically between GPU `NV12` direct output and CPU `BGRA8` overlay output.
+    pub fn set_prefer_gpu_nv12(&self, enabled: bool) {
+        self.want_nv12.store(enabled, Ordering::Release);
+    }
+
+    /// Returns the most recent zero-copy stream payload (`Nv12` or `Bgra`) and sequence number.
+    pub fn latest_payload(&self) -> Option<(u64, StreamFramePayload)> {
         self.latest
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|(seq, img)| (*seq, Arc::clone(img))))
+            .and_then(|g| g.as_ref().map(|(seq, p)| (*seq, p.clone())))
+    }
+
+    /// Returns a zero-copy `Arc` handle and monotonic sequence number for the most recent BGRA frame.
+    pub fn latest_frame_arc(&self) -> Option<(u64, Arc<CapturedImage>)> {
+        self.latest.lock().ok().and_then(|g| match g.as_ref() {
+            Some((seq, StreamFramePayload::Bgra(img))) => Some((*seq, Arc::clone(img))),
+            _ => None,
+        })
     }
 
     /// Returns a cloned copy of the most recent cropped `CapturedImage`.
     pub fn latest_frame(&self) -> Option<CapturedImage> {
-        self.latest
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|(_, img)| (**img).clone()))
+        self.latest_frame_arc().map(|(_, img)| (*img).clone())
     }
 
     /// Signals the background WGC capture session to stop and closes its WinRT resources cleanly.
@@ -463,6 +483,26 @@ pub fn start_monitor_stream(
     crop_rect: Rect,
     hdr_white_nits: Option<f32>,
 ) -> Result<WgcStreamSession> {
+    start_monitor_stream_nv12(
+        hmonitor_raw,
+        monitor_rect,
+        crop_rect,
+        hdr_white_nits,
+        None,
+        false,
+    )
+}
+
+/// Starts an event-driven WGC capture stream with optional GPU `ID3D11VideoProcessor`
+/// `BGRA8 -> NV12` conversion and scaling targeting `nv12_target_size`.
+pub fn start_monitor_stream_nv12(
+    hmonitor_raw: isize,
+    monitor_rect: Rect,
+    crop_rect: Rect,
+    hdr_white_nits: Option<f32>,
+    nv12_target_size: Option<(u32, u32)>,
+    initial_prefer_nv12: bool,
+) -> Result<WgcStreamSession> {
     if !crop_rect.is_valid() || !monitor_rect.contains_rect(crop_rect) {
         return Err(CaptureError::InvalidRect(crop_rect));
     }
@@ -476,6 +516,10 @@ pub fn start_monitor_stream(
 
     let latest = Arc::new(Mutex::new(None));
     let latest_bg = Arc::clone(&latest);
+    let want_nv12 = Arc::new(AtomicBool::new(
+        initial_prefer_nv12 && nv12_target_size.is_some(),
+    ));
+    let want_nv12_bg = Arc::clone(&want_nv12);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(2);
@@ -527,6 +571,8 @@ pub fn start_monitor_stream(
 
             let mut canvas_tex: Option<(u32, u32, ID3D11Texture2D)> = None;
             let mut crop_staging: Option<(u32, u32, ID3D11Texture2D)> = None;
+            let mut gpu_nv12: Option<crate::GpuNv12Converter> = None;
+            let mut gpu_nv12_failed = false;
             let mut frame_seq: u64 = 0;
             let mut last_processed: Option<Instant> = None;
 
@@ -560,19 +606,28 @@ pub fn start_monitor_stream(
                     continue;
                 };
 
-                if let Ok(img) = process_stream_frame(
+                let target_nv12 = if !gpu_nv12_failed && want_nv12_bg.load(Ordering::Acquire) {
+                    nv12_target_size
+                } else {
+                    None
+                };
+
+                if let Ok(payload) = process_stream_frame(
                     &mut d3d,
                     &frame,
                     local_crop,
                     is_hdr,
                     hdr_white_nits,
+                    target_nv12,
+                    &mut gpu_nv12,
+                    &mut gpu_nv12_failed,
                     &mut canvas_tex,
                     &mut crop_staging,
                 ) {
                     frame_seq = frame_seq.wrapping_add(1).max(1);
                     last_processed = Some(Instant::now());
                     if let Ok(mut guard) = latest_bg.lock() {
-                        *guard = Some((frame_seq, Arc::new(img)));
+                        *guard = Some((frame_seq, payload));
                     }
                 }
                 let _ = frame.Close();
@@ -587,6 +642,7 @@ pub fn start_monitor_stream(
     match ready_rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => Ok(WgcStreamSession {
             latest,
+            want_nv12,
             stop,
             wake_tx,
             worker: Some(worker),
@@ -640,15 +696,19 @@ unsafe fn init_wgc_stream(
     Ok((d3d, frame_pool, session, use_hdr))
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn process_stream_frame(
     d3d: &mut PersistentD3D,
     frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
     local_crop: Rect,
     is_hdr: bool,
     hdr_white_nits: Option<f32>,
+    nv12_target_size: Option<(u32, u32)>,
+    gpu_nv12: &mut Option<crate::GpuNv12Converter>,
+    gpu_nv12_failed: &mut bool,
     canvas_tex: &mut Option<(u32, u32, ID3D11Texture2D)>,
     crop_staging: &mut Option<(u32, u32, ID3D11Texture2D)>,
-) -> Result<CapturedImage> {
+) -> Result<StreamFramePayload> {
     let surface = frame.Surface()?;
     let dxgi_access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
     let raw_tex: ID3D11Texture2D = dxgi_access.GetInterface()?;
@@ -749,6 +809,40 @@ unsafe fn process_stream_frame(
         return Err(CaptureError::InvalidRect(local_crop));
     }
 
+    let ctex = &canvas_tex.as_ref().unwrap().2;
+    let cx = local_crop.x.max(0) as u32;
+    let cy = local_crop.y.max(0) as u32;
+
+    if let Some((dst_w, dst_h)) = nv12_target_size {
+        if !*gpu_nv12_failed {
+            let need_new = gpu_nv12
+                .as_ref()
+                .is_none_or(|c| !c.matches(desc.Width, desc.Height, dst_w, dst_h));
+            if need_new {
+                match crate::GpuNv12Converter::new(
+                    &d3d.d3d_device,
+                    &d3d.d3d_context,
+                    desc.Width,
+                    desc.Height,
+                    dst_w,
+                    dst_h,
+                ) {
+                    Ok(conv) => *gpu_nv12 = Some(conv),
+                    Err(_) => *gpu_nv12_failed = true,
+                }
+            }
+            if let Some(ref mut conv) = gpu_nv12 {
+                if let Ok(nv12_frame) =
+                    conv.convert_and_readback(&d3d.d3d_context, ctex, cx, cy, cw, ch)
+                {
+                    return Ok(StreamFramePayload::Nv12(Arc::new(nv12_frame)));
+                } else {
+                    *gpu_nv12_failed = true;
+                }
+            }
+        }
+    }
+
     if crop_staging
         .as_ref()
         .is_none_or(|(w, h, _)| *w != cw || *h != ch)
@@ -775,10 +869,7 @@ unsafe fn process_stream_frame(
         *crop_staging = Some((cw, ch, stex));
     }
 
-    let ctex = &canvas_tex.as_ref().unwrap().2;
     let stex = &crop_staging.as_ref().unwrap().2;
-    let cx = local_crop.x.max(0) as u32;
-    let cy = local_crop.y.max(0) as u32;
     let sbox = D3D11_BOX {
         left: cx,
         top: cy,
@@ -801,5 +892,7 @@ unsafe fn process_stream_frame(
     }
     d3d.d3d_context.Unmap(stex, 0);
 
-    CapturedImage::new(cw, ch, bgra)
+    Ok(StreamFramePayload::Bgra(Arc::new(CapturedImage::new(
+        cw, ch, bgra,
+    )?)))
 }

@@ -3,6 +3,7 @@ pub mod cursor;
 pub mod gdi;
 pub mod geometry;
 pub mod gif_rec;
+pub mod gpu_nv12;
 pub mod hdr_shader;
 pub mod image_buf;
 pub mod monitor;
@@ -17,11 +18,15 @@ pub use geometry::{
     VirtualDesktop,
 };
 pub use gif_rec::GifRecorder;
+pub use gpu_nv12::{GpuNv12Converter, Nv12Frame};
 pub use image_buf::{tonemap_rgba16f_to_bgra8, CapturedImage};
 pub use monitor::{enumerate_monitors, MonitorInfo};
-pub use mp4_rec::{Mp4AudioOptions, Mp4Recorder};
+pub use mp4_rec::{mp4_target_dimensions, Mp4AudioOptions, Mp4Recorder};
 pub use stitch::{ScrollDirection, ScrollStitcher, StitchOutcome};
-pub use wgc::{start_monitor_stream, warm_wgc_worker, WgcStreamSession};
+pub use wgc::{
+    start_monitor_stream, start_monitor_stream_nv12, warm_wgc_worker, StreamFramePayload,
+    WgcStreamSession,
+};
 
 use thiserror::Error;
 

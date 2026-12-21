@@ -4,6 +4,20 @@
 
 ---
 
+## [v2.2.0] - 2026-12-21
+
+### 新增功能与性能优化 (Features & Performance)
+- **GIF 脏矩形差分编码与录屏体验升级**：
+  - `GifRecorder` 新增相邻帧最小变化包围盒裁剪与区域内未变化像素透明化（配合 GIF89a `DisposalMethod::Keep`），并自动合并完全静止的重复帧时长，在保持 `1.0x` 原速的同时显著压缩静止画面 GIF 体积。
+  - 录屏悬浮胶囊新增实时编码帧率（EMA 平滑 `fps`）显示、编码路径悬停提示（`GPU NV12` / `CPU NV12` / `脏矩形 GIF`）及 **`3s` 倒计时重录** 按钮。
+- **长截图接缝微调与裁底容错**：
+  - `ScrollStitcher` 新增 `last_added_rows`、`adjust_last_seam` 与 `trim_tail_rows`；长截图预览顶栏新增 `接缝(Npx): -8 / -2 / +2 / +8 | 裁底16` 快捷微调栏，便于快速修正偶发拼接错位或去除底部漂浮干扰。
+- **MP4 D3D11 GPU `BGRA -> NV12` 硬件转换管线**：
+  - 新增 `GpuNv12Converter`（基于 `ID3D11VideoDevice` / `ID3D11VideoProcessor`），在 GPU 端完成 `BGRA8 -> NV12` 色彩转换与缩放并仅回读紧凑的 `NV12` 平面（回读带宽降低 62.5%）。
+  - `WgcStreamSession` 支持按需动态切换 GPU `NV12` / CPU `BGRA`：无鼠标/波纹/按键叠加时直通 GPU `NV12`，启用叠加或显卡不支持时自动无缝回退至 CPU 定点 `NV12` 路径。
+
+---
+
 ## [v2.1.5] - 2026-12-16
 
 ### 性能优化 (Performance)
