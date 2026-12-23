@@ -3,6 +3,9 @@
   <h1>闪贴 (FlashPin)</h1>
   <p><strong>轻量、高性能的 Windows 原生截图、贴图、PP-OCRv6 本地识字与 AI 翻译工具（Rust 构建）</strong></p>
   <p>
+    简体中文 | <a href="./README.en.md">English</a>
+  </p>
+  <p>
     <a href="https://github.com/DDSSY/flashpin/releases/latest"><img src="https://img.shields.io/github/v/release/DDSSY/flashpin?style=flat-square&color=2563eb" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Built%20With-Rust-orange?style=flat-square" alt="Built with Rust" />
@@ -10,63 +13,69 @@
   </p>
 </div>
 
----
+与 **Snipaste**、**PixPin**、**ShareX** 相比，闪贴主打 **Rust 原生低空闲内存 + 内置离线 PP-OCRv6 识字与敏感信息自动打码 + AI 原位译文覆盖 + D3D11 GPU 加速有声录屏**，在单个轻量客户端中兼顾日常截图效率与隐私控制。
 
 ## 下载与安装
 
-前往 [**GitHub Releases 最新版本页面**](https://github.com/DDSSY/flashpin/releases/latest) 下载：
+前往 [Releases 页面](https://github.com/DDSSY/flashpin/releases/latest) 下载对应文件。**普通新用户请直接下载 `setup.exe`**：
 
-| 安装包 / 压缩包 | 适用场景 | 说明 |
-| :--- | :--- | :--- |
-| **`flashpin-v*-win64-setup.exe`** | 普通安装（推荐） | 标准 Windows 安装向导，支持桌面快捷方式、开始菜单、开箱即用与静默升级 |
-| **`flashpin-v*-win64-portable.zip`** | 绿色便携 / U 盘 | 解压即用，内含完整主程序与 PP-OCRv6 / ONNX Runtime 运行时；附带 `install.ps1` / `uninstall.ps1` |
-| **`flashpin-v*-win64-app-only.zip`** | 客户端增量热更新 | 仅含 `flashpin.exe` 主程序（~5 MB），供设置页自动热更新下载覆盖 |
+| 安装包 / 压缩包 | 适用场景 | 体积参考（v2.2.0） | 说明 |
+| :--- | :--- | :--- | :--- |
+| **`flashpin-v*-win64-setup.exe`** | **普通安装（推荐）** | ~34.2 MB | 标准 Windows 安装向导，默认安装至 `%LOCALAPPDATA%\Programs\FlashPin`（无需管理员权限），支持桌面快捷方式、开始菜单与静默升级 |
+| **`flashpin-v*-win64-portable.zip`** | 绿色便携 / U 盘 | ~36.6 MB | 解压即用，内含完整主程序与 PP-OCRv6 / ONNX Runtime 运行时；附带 `install.ps1` / `uninstall.ps1` |
+| **`flashpin-v*-win64-app-only.zip`** | 仅客户端热更新 | ~5.09 MB | 仅含 `flashpin.exe` 主程序，供程序内增量热更新使用，**新用户请勿单独下载** |
 
-> 完整版本历史与改动详情请查看 [**CHANGELOG.md**](./CHANGELOG.md)。
+### 系统前置条件
 
----
+- **操作系统**：Windows x64（64 位架构）。
+- **权限**：安装版配置为当前用户级安装（`PrivilegesRequired=lowest`），无需管理员权限。
+- **硬件加速**：本地 PP-OCRv6 默认使用 DirectML GPU 加速，不支持时自动回退 CPU；MP4 录屏支持 D3D11 GPU NV12 硬件转换管线，不支持或启用叠加时自动回退 CPU NV12。
+- **音频设备**：MP4 录屏支持 WASAPI 系统内录与麦克风混音；无音频设备时自动回退为纯画面录制。
+
+### SmartScreen 拦截提示与 SHA-256 校验
+
+当前发布安装包尚未进行代码签名，首次运行可能触发 Windows Defender SmartScreen 提示：
+
+1. 请确认下载来源为本仓库官方 [Releases 页面](https://github.com/DDSSY/flashpin/releases)。
+2. 建议先与同版本的 `SHA256SUMS.txt` 核对文件哈希（PowerShell）：
+   ```powershell
+   Get-FileHash .\flashpin-v2.2.0-win64-setup.exe -Algorithm SHA256
+   ```
+3. 确认哈希一致后，在 SmartScreen 弹窗中点击 **「更多信息」→「仍要运行」**。
 
 ## 核心功能介绍
 
 ### 1. 极速截图与智能选区
-- **多屏与高分屏原生支持**：支持多显示器、混合 DPI 与负坐标虚拟桌面，支持 HDR 屏幕（`RGBA16F`）色调映射还原真实观感。
-- **Win32 + UIA 窗口与控件识别**：自动过滤幽灵窗口/遮挡层，精准识别桌面窗口、子控件及浏览器内容区域；支持按层级切换父/子区域。
-- **Visual Edge Snapping 图像梯度边缘吸附**：对原生 UIA 无法识别的网页卡片、自绘控件、游戏/图片内容，自动基于图像梯度提取紧致边缘并磁吸对齐。
-- **像素级放大镜**：选区拖拽与调色时实时显示局部像素放大视图与精确坐标/色值（HEX）。
+- 多屏 / 混合 DPI / 负坐标虚拟桌面与 HDR（RGBA16F）色调映射。
+- Win32 Z-Order 与 UIA 窗口/控件层级识别（过滤幽灵窗口与遮挡层），支持视觉边缘吸附（Visual Edge Snapping）。
+- 像素级放大镜（HEX 色值与坐标）。
 
 ### 2. 无闪高颜值贴图
-- **零闪烁平滑贴图**：截图确认贴图后无缝平滑过渡为独立置顶窗口，支持保留原生背景与边缘投影。
-- **效率交互**：滚轮直接缩放贴图大小，`Ctrl + 滚轮` 调节窗口透明度，支持旋转、水平/垂直翻转与鼠标穿透。
-- **多贴图边缘磁吸对齐**：拖动贴图靠近其他贴图或屏幕工作区边缘时自动吸附对齐，多图对比更整洁。
-- **50% 叠图对比模式**：右键一键切换至半透明叠图对比状态，方便 UI 走查、设计稿像素级核对。
-- **剪贴板直贴与跨应用拖拽发送**：支持一键将剪贴板图片或文本直接生成桌面贴图窗口（默认快捷键 `F3`），并支持通过贴图悬停栏、`Ctrl + 拖动` 或历史窗口将原图直接拖往微信、钉钉、浏览器等外部应用（OLE `CF_HDROP`）。
+- 零闪烁平滑贴图；滚轮缩放、`Ctrl + 滚轮` 调透明度、旋转/翻转、鼠标穿透。
+- 多贴图边缘磁吸对齐与 50% 叠图对比模式。
+- 剪贴板直贴与跨应用 OLE `CF_HDROP` 拖拽发送。
 
 ### 3. 本地离线 PP-OCRv6 识字与自动打码
-- **PP-OCRv6 + ONNX Runtime（默认 DirectML GPU 加速）**：内置本地轻量 ONNX 模型，支持核显/独显 DirectML 加速并自动回退 CPU；开启常驻预热后二次识别秒级出结果。
-- **弹窗识字与搜索复制**：独立可拖拽 Fluent 风格 OCR 弹窗，支持关键词检索、一键复制全部或划词局部复制，并支持二维码识别。
-- **敏感信息一键自动打码**：基于 OCR 行/词级检测框自动识别 **手机号、身份证号、邮箱地址、IP 地址、API Key / Token** 等敏感信息并精准生成模糊/马赛克遮罩，支持贴图与截图界面一键触发。
+- 基于 ONNX Runtime（默认 DirectML GPU 加速，自动回退 CPU），支持按需懒加载与空闲 3 分钟自动卸载以节省内存。
+- Fluent 风格弹窗识字、搜索复制与二维码识别（`rqrr`）。
+- 基于 OCR 检测框自动识别手机号、身份证号、邮箱、IP、API Key/Token 并自动打码。
 
 ### 4. AI 翻译与原位译文覆盖
-- **兼容 OpenAI Chat Completions 接口**：支持自定义 API Base URL、API Key 与模型，设置页内置**一键测试连接**按钮。
-- **悬浮翻译与智能缓存**：支持快速批处理与流式翻译输出，内置本地译文缓存避免重复请求浪费额度。
-- **原位覆盖与烘焙导出**：自动采样原文背景色并匹配高对比度字体覆盖译文；开启「原位覆盖」后，复制图片与保存导出将直接输出覆写译文后的成图。
+- 兼容 OpenAI Chat Completions 接口（自定义 Base URL / API Key / 模型，默认模型 `gpt-4o-mini`，内置测试连接）。
+- 流式/批处理悬浮翻译与本地缓存；自动采样背景色并原位覆盖译文，支持烘焙导出。
 
 ### 5. 专业标注、水印美化、长截图与有声区域录屏
-- **紧凑分组工具栏与丰富标注**：采用单行同类归组悬浮条，提供矩形、椭圆、箭头、画笔、荧光笔、序号标号、聚光灯、**局部放大镜（Loupe 2x–4x）**、文字、马赛克与高斯模糊，支持撤销/重做与控点拖拽编辑。
-- **一键 Mockup 美化与自定义文字水印**：自动为截图或贴图添加渐变背景、圆角外框、macOS/Win11 标题栏与柔和投影，并支持斜向平铺/角标动态日期时间水印（截图与贴图右键均可一键开关）。
-- **智能长截图拼接**：支持自动滚动或手动滚动，自动识别向下/向右拼接方向，并自动剔除页面右侧滚动条与左侧固定导航/侧边栏干扰。
-- **有声区域录屏（GIF / H.264 + AAC MP4）**：支持选区录制动图或高清视频，MP4 模式支持 WASAPI 系统内录与麦克风实时混音（AAC 音轨），可选鼠标点击高亮与按键提示 HUD。
-- **截图与 OCR 历史记录**：本地保存截图、贴图、长图历史及 OCR 文本索引，支持按类型筛选与关键词搜索快速回溯。
+- 紧凑分组工具栏：矩形、椭圆、箭头、画笔、荧光笔、序号、聚光灯、放大镜（Loupe 2x–4x）、文字、马赛克、高斯模糊。
+- 一键 Mockup 美化与动态日期水印。
+- 自动/手动长截图拼接（向下/向右，剔除滚动条与固定侧边栏，支持接缝微调与裁底快捷栏）。
+- 区域录屏导出 GIF（脏矩形差分编码）或 H.264 + AAC MP4（WASAPI 系统内录与麦克风混音，可选鼠标点击高亮与按键 HUD，悬浮胶囊实时显示帧率与重录入口）。
+- 本地截图与 OCR 历史索引搜索。
 
 ### 6. 内置增量热更新与国内镜像容错
-- 内置 GitHub Releases 清单检测与 SHA-256 严格校验更新机制，仅下载 ~5 MB 主程序包并原子替换重启，完整保留所有设置、历史记录与本地 OCR 模型。
-- 针对网络访问 GitHub Releases 受限场景，内置多路国内镜像（`ghfast.top` / `gh-proxy.org`）自动回退，且对每个候选源均严格执行 SHA-256 与 ZIP 完整性校验。
-
----
+- 基于 GitHub Releases `latest.json` 清单，仅下载 ~5 MB `app-only` 主程序包。
+- 内置多路国内镜像（`https://ghfast.top/` / `https://gh-proxy.org/`）自动回退，并对下载包严格执行 SHA-256、ZIP CRC-32 与可执行文件 `MZ` 文件头校验。
 
 ## 默认快捷键速查
-
-所有全局快捷键均可在「系统托盘右键 → 设置 → 快捷键」中自定义：
 
 | 功能 | 默认快捷键 | 说明 |
 | :--- | :--- | :--- |
@@ -76,21 +85,42 @@
 | 隐藏 / 显示全部贴图 | `Shift + F3` | 一键切换所有贴图窗口显示状态 |
 | 区域录屏 | `Ctrl + Alt + G` | 框选区域录制 GIF 或 MP4 |
 
----
+## 隐私与联网行为说明
+
+- **离线优先**：截图、贴图、标注、长截图、录屏、二维码识别及 PP-OCRv6 本地识字均在本地完成。不配置 AI 翻译且关闭自动更新检查时，软件不会主动发起外部网络请求。
+- **AI 翻译 API Key 存储**：`translate_api_url`、`translate_api_key`、`translate_model` 等配置以 **明文 JSON** 保存在 `config.json` 中（当前未启用 DPAPI 或系统密钥环加密）。请勿在共享或不受信任的设备上保存高权限 Key，也不要公开分享包含敏感字段的 `config.json`。
+- **更新检查与镜像**：默认开启启动更新检查（`auto_check_update: true`）。程序启动 12 秒后请求 `https://github.com/DDSSY/flashpin/releases/latest/download/latest.json`；若发现新版本，**仅弹出桌面通知提醒**，不会在后台静默下载或安装。下载更新包时，镜像源仅用于传输发行包，客户端会强制验证 SHA-256、ZIP CRC-32 与 `MZ` 文件头。
+
+### 如何关闭自动更新检查
+
+打开 `config.json`（路径见下方「配置与数据存储说明」），将 `auto_check_update` 改为 `false` 并重启软件即可：
+
+```json
+{
+  "auto_check_update": false
+}
+```
+
+## 常见问题（FAQ）
+
+- **Q：快捷键和其他软件冲突怎么办？**  
+  默认注册 `Ctrl + Alt + S`、`Ctrl + Alt + O`、`F3`、`Shift + F3`、`Ctrl + Alt + G`。可在软件偏好设置中调整相关快捷键配置，或直接修改 `config.json` 后重启。
+- **Q：从旧版 `PixPin-RS` 升级需要注意什么？**  
+  `v2.1.2` 起加载配置时会自动将旧版 `PixPin-RS` 遗留的文件名模板前缀迁移为 `FlashPin_...`，并将默认保存目录从 `...\pixpin-rs` 迁移至 `Pictures\FlashPin`；`v1.1.0` 已支持无缝迁移旧版 `pixpin-rs` 配置目录。
+- **Q：没有麦克风或音频设备时录屏会报错吗？**  
+  不会。MP4 录屏在未检测到音频设备时会自动回退为纯画面录制。
+- **Q：平时挂在后台占内存多吗？**  
+  `v2.1.0` 起已优化空载策略：截图宿主进程（`--snip-host`）按需拉起并在空闲 90 秒后退出，OCR 引擎懒加载并在空闲 3 分钟后卸载。
 
 ## 配置与数据存储说明
 
-- **便携模式**：若 `flashpin.exe` 同级目录下存在 `config.json`，配置将优先读写该文件（适合解压版随身携带）。
+- **便携模式**：`flashpin.exe` 同级目录下存在 `config.json` 时优先读写该文件。
 - **标准安装 / 默认目录**：
   - 配置文件：`%APPDATA%\FlashPin\config.json`
   - 历史记录与索引：`%APPDATA%\FlashPin\history\`
   - 本地 OCR 模型与运行时：`%LOCALAPPDATA%\FlashPin\models\`（便携版亦支持同目录 `models\`）
 
----
-
 ## 工程结构与本地构建
-
-项目基于 Rust Workspace 组织，包含 7 个核心 Crate：
 
 - `crates/app`：主程序入口、托盘常驻、CLI 子命令、配置管理、历史索引、AI 翻译客户端与热更新器
 - `crates/capture`：DXGI / GDI / WGC 抓屏、HDR 色调映射、长截图滚动拼接、GIF / MP4 录制
@@ -115,9 +145,10 @@ cargo test --workspace --locked
 .\scripts\package-release.ps1 -RepoSlug "DDSSY/flashpin"
 ```
 
----
-
 ## 发布与自动化 CI
 
-- 仓库：https://github.com/DDSSY/flashpin
-- 发布工作流：[`.github/workflows/release.yml`](.github/workflows/release.yml)（推送 `v*.*.*` 标签或手动触发 `workflow_dispatch` 时，自动在 Windows Runner 上运行测试、构建、生成 Setup 安装包并挂载 Release 资产与 `latest.json`）
+仓库配置了 `.github/workflows/release.yml`：推送 `v*.*.*` 标签或手动触发 `workflow_dispatch` 时，GitHub Actions 会在 Windows Runner 上自动完成测试、构建、打包，并生成 `latest.json` 与 `SHA256SUMS.txt` 挂载至对应 Release。
+
+## 开源协议
+
+本项目采用 **MIT OR Apache-2.0** 双重协议授权，详见 [LICENSE-MIT](./LICENSE-MIT) 与 [LICENSE-APACHE](./LICENSE-APACHE)。安全漏洞反馈与二进制校验说明请见 [SECURITY.md](./SECURITY.md)。
