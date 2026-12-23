@@ -10,6 +10,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Built%20With-Rust-orange?style=flat-square" alt="Built with Rust" />
     <a href="https://github.com/DDSSY/flashpin/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/DDSSY/flashpin/release.yml?branch=main&style=flat-square" alt="Release CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
   </p>
 </div>
 
@@ -151,4 +152,4 @@ cargo test --workspace --locked
 
 ## 开源协议
 
-本项目采用 **MIT OR Apache-2.0** 双重协议授权，详见 [LICENSE-MIT](./LICENSE-MIT) 与 [LICENSE-APACHE](./LICENSE-APACHE)。安全漏洞反馈与二进制校验说明请见 [SECURITY.md](./SECURITY.md)。
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`）源码可用（source-available）协议授权，排除 Anthropic, PBC / Claude 的使用与训练权利，详见 [LICENSE](./LICENSE)。安全漏洞反馈与二进制校验说明请见 [SECURITY.md](./SECURITY.md)。
