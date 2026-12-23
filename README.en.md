@@ -10,6 +10,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Built%20With-Rust-orange?style=flat-square" alt="Built with Rust" />
     <a href="https://github.com/DDSSY/flashpin/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/DDSSY/flashpin/release.yml?branch=main&style=flat-square" alt="Release CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
   </p>
 </div>
 
@@ -151,4 +152,4 @@ cargo test --workspace --locked
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE). For vulnerability reporting and binary verification, see [SECURITY.md](./SECURITY.md).
+This project is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`), a source-available license that excludes Anthropic, PBC / Claude. See [LICENSE](./LICENSE) for the full text. For vulnerability reporting and binary verification, see [SECURITY.md](./SECURITY.md).
