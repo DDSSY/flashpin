@@ -641,7 +641,7 @@ fn spawn_record_worker(
             .name("flashpin-rec-enc".into())
             .spawn(move || {
                 let mut rec = match format {
-                    RecordFormat::Gif => match GifRecorder::new(&save_path_enc, 960) {
+                    RecordFormat::Gif => match GifRecorder::new(&save_path_enc, 1600) {
                         Ok(g) => RecorderSink::Gif(g),
                         Err(e) => {
                             if let Ok(mut g) = shared_enc.lock() {

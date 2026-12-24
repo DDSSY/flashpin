@@ -4,6 +4,16 @@
 
 ---
 
+## [v2.2.1] - 2026-12-24
+
+### 修复与优化 (Fixes & Improvements)
+- **紧急修复 `v2.2.0` GIF 脏矩形编码花屏/马赛克问题**：
+  - `GifRecorder` 改为直接调用 `gif` (`0.14.2`) 底层 `Encoder`，修复此前 `image::codecs::gif::GifEncoder` 丢弃 `left`/`top` 偏移并强制 `DisposalMethod::Background` 导致的画面错位、背景清空与满屏花屏；新增单测验证合成后像素坐标与背景保留。
+- **提升 GIF 录屏清晰度**：
+  - 将 GIF 最大导出宽度由 `960px` 提升至 `1600px`，缩放算法由 `Triangle` 切换为更锐利的 `CatmullRom`，显著改善高分屏文字清晰度。
+
+---
+
 ## [v2.2.0] - 2026-12-21
 
 ### 新增功能与性能优化 (Features & Performance)

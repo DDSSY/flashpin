@@ -3,8 +3,8 @@ use std::io::BufWriter;
 use std::path::Path;
 use std::time::Duration;
 
-use image::codecs::gif::{GifEncoder, Repeat};
-use image::{imageops, Delay, Frame, ImageBuffer, Rgba, RgbaImage};
+use gif::{DisposalMethod, Encoder as RawGifEncoder, Frame as RawGifFrame, Repeat};
+use image::{imageops, ImageBuffer, Rgba, RgbaImage};
 
 use crate::{CaptureError, CapturedImage, Result};
 
@@ -96,7 +96,7 @@ fn compute_dirty_rect(prev: &RgbaImage, curr: &RgbaImage, threshold: u8) -> Opti
 
 /// Builds a cropped delta RGBA frame with unchanged pixels masked to transparent (alpha = 0)
 /// so GIF89a `DisposalMethod::Keep` keeps previous pixels intact while shrinking LZW payload.
-fn build_delta_subframe(prev: &RgbaImage, curr: &RgbaImage, dirty: DirtyRect) -> RgbaImage {
+fn build_delta_subframe(prev: &RgbaImage, curr: &RgbaImage, dirty: DirtyRect) -> Vec<u8> {
     let w = prev.width() as usize;
     let dw = dirty.width as usize;
     let dh = dirty.height as usize;
@@ -124,14 +124,16 @@ fn build_delta_subframe(prev: &RgbaImage, curr: &RgbaImage, dirty: DirtyRect) ->
         }
     }
 
-    ImageBuffer::from_raw(dirty.width, dirty.height, out).expect("delta subframe size matches")
+    out
 }
 
-/// Streaming animated GIF encoder with automatic resolution capping, dirty-rect delta
-/// compression, and real-time wall-clock delay pacing.
+/// Streaming animated GIF encoder with automatic resolution capping, true dirty-rect delta
+/// compression (`left`/`top` + `DisposalMethod::Keep`), and real-time wall-clock delay pacing.
 pub struct GifRecorder {
-    encoder: GifEncoder<BufWriter<File>>,
+    writer: Option<BufWriter<File>>,
+    encoder: Option<RawGifEncoder<BufWriter<File>>>,
     max_width: u32,
+    speed: i32,
     frame_count: usize,
     encoded_frame_count: usize,
     pending_timed: Option<PendingTimedGifFrame>,
@@ -148,11 +150,11 @@ impl GifRecorder {
             }
         }
         let file = File::create(path)?;
-        let mut encoder = GifEncoder::new_with_speed(BufWriter::new(file), 10);
-        encoder.set_repeat(Repeat::Infinite)?;
         Ok(Self {
-            encoder,
+            writer: Some(BufWriter::new(file)),
+            encoder: None,
             max_width: max_width.max(120),
+            speed: 10,
             frame_count: 0,
             encoded_frame_count: 0,
             pending_timed: None,
@@ -169,6 +171,25 @@ impl GifRecorder {
         self.encoded_frame_count
     }
 
+    fn ensure_encoder(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Result<&mut RawGifEncoder<BufWriter<File>>> {
+        if self.encoder.is_none() {
+            let writer = self
+                .writer
+                .take()
+                .ok_or_else(|| CaptureError::Other("GIF writer already consumed".into()))?;
+            let mut enc = RawGifEncoder::new(writer, width, height, &[])
+                .map_err(|e| CaptureError::Other(format!("GIF encoder init failed: {e}")))?;
+            enc.set_repeat(Repeat::Infinite)
+                .map_err(|e| CaptureError::Other(format!("GIF set_repeat failed: {e}")))?;
+            self.encoder = Some(enc);
+        }
+        Ok(self.encoder.as_mut().unwrap())
+    }
+
     fn prepare_rgba_buf(&self, img: &CapturedImage) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
         let rgba = img.to_rgba();
         let raw_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -183,7 +204,7 @@ impl GifRecorder {
                 &raw_buf,
                 self.max_width,
                 new_h,
-                imageops::FilterType::Triangle,
+                imageops::FilterType::CatmullRom,
             ))
         } else {
             Ok(raw_buf)
@@ -191,31 +212,53 @@ impl GifRecorder {
     }
 
     fn emit_canvas(&mut self, buf: RgbaImage, delay_ms: u32) -> Result<()> {
-        let delay = Delay::from_numer_denom_ms(delay_ms.max(20), 1);
-        let frame = if let Some(ref prev) = self.prev_canvas {
+        let (cw, ch) = buf.dimensions();
+        let cw_u16 = u16::try_from(cw)
+            .map_err(|_| CaptureError::Other(format!("GIF width {cw} exceeds u16::MAX")))?;
+        let ch_u16 = u16::try_from(ch)
+            .map_err(|_| CaptureError::Other(format!("GIF height {ch} exceeds u16::MAX")))?;
+        let delay_ticks = (delay_ms.max(20) / 10).clamp(2, u16::MAX as u32) as u16;
+        let speed = self.speed;
+
+        // Build the GIF frame with exact `left`, `top`, and `DisposalMethod::Keep`
+        // (note: `image::codecs::gif::GifEncoder` discards `left`/`top` and forces `Background`).
+        let (left, top, sub_w, sub_h, mut sub_rgba) = if let Some(ref prev) = self.prev_canvas {
             if prev.dimensions() == buf.dimensions() {
                 if let Some(dirty) = compute_dirty_rect(prev, &buf, 2) {
-                    let full_area = (buf.width() as u64) * (buf.height() as u64);
+                    let full_area = (cw as u64) * (ch as u64);
                     let dirty_area = (dirty.width as u64) * (dirty.height as u64);
                     if dirty_area * 100 <= full_area * 80 {
-                        let sub = build_delta_subframe(prev, &buf, dirty);
-                        Frame::from_parts(sub, dirty.left, dirty.top, delay)
+                        let data = build_delta_subframe(prev, &buf, dirty);
+                        (
+                            dirty.left as u16,
+                            dirty.top as u16,
+                            dirty.width as u16,
+                            dirty.height as u16,
+                            data,
+                        )
                     } else {
-                        Frame::from_parts(buf.clone(), 0, 0, delay)
+                        (0, 0, cw_u16, ch_u16, buf.as_raw().clone())
                     }
                 } else {
-                    // Completely identical frame emitted directly (e.g. non-timed push_frame).
-                    let px = ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
-                    Frame::from_parts(px, 0, 0, delay)
+                    (0, 0, 1u16, 1u16, vec![0u8, 0, 0, 0])
                 }
             } else {
-                Frame::from_parts(buf.clone(), 0, 0, delay)
+                (0, 0, cw_u16, ch_u16, buf.as_raw().clone())
             }
         } else {
-            Frame::from_parts(buf.clone(), 0, 0, delay)
+            (0, 0, cw_u16, ch_u16, buf.as_raw().clone())
         };
 
-        self.encoder.encode_frame(frame)?;
+        let mut frame = RawGifFrame::from_rgba_speed(sub_w, sub_h, &mut sub_rgba, speed);
+        frame.left = left;
+        frame.top = top;
+        frame.delay = delay_ticks;
+        frame.dispose = DisposalMethod::Keep;
+
+        let encoder = self.ensure_encoder(cw_u16, ch_u16)?;
+        encoder
+            .write_frame(&frame)
+            .map_err(|e| CaptureError::Other(format!("GIF write_frame failed: {e}")))?;
         self.prev_canvas = Some(buf);
         self.encoded_frame_count += 1;
         Ok(())
@@ -291,8 +334,8 @@ impl GifRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::codecs::gif::GifDecoder;
-    use image::AnimationDecoder;
+    use image::codecs::gif::{GifDecoder, GifEncoder};
+    use image::{AnimationDecoder, Delay, Frame};
 
     fn make_frame_with_box(w: u32, h: u32, bx: u32, by: u32, color: [u8; 4]) -> CapturedImage {
         let mut bgra = vec![240u8; (w * h * 4) as usize];
@@ -370,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_rect_delta_shrinks_mostly_static_gif_and_merges_duplicates() {
+    fn dirty_rect_delta_preserves_composited_pixels_and_shrinks_gif() {
         let delta_path = std::env::temp_dir().join(format!(
             "flashpin_gif_delta_test_{}.gif",
             std::process::id()
@@ -381,7 +424,9 @@ mod tests {
         let mut rec = GifRecorder::new(&delta_path, 320).unwrap();
         let mut raw_encoder =
             GifEncoder::new_with_speed(BufWriter::new(File::create(&full_path).unwrap()), 10);
-        raw_encoder.set_repeat(Repeat::Infinite).unwrap();
+        raw_encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
 
         let frames = [
             (
@@ -394,19 +439,19 @@ mod tests {
             ), // duplicate
             (
                 200,
-                make_frame_with_box(240, 160, 40, 20, [20, 20, 240, 255]),
+                make_frame_with_box(240, 160, 60, 80, [20, 20, 240, 255]),
             ),
             (
                 300,
-                make_frame_with_box(240, 160, 60, 20, [20, 20, 240, 255]),
+                make_frame_with_box(240, 160, 120, 90, [20, 20, 240, 255]),
             ),
             (
                 400,
-                make_frame_with_box(240, 160, 60, 20, [20, 20, 240, 255]),
+                make_frame_with_box(240, 160, 120, 90, [20, 20, 240, 255]),
             ), // duplicate
             (
                 500,
-                make_frame_with_box(240, 160, 80, 20, [20, 20, 240, 255]),
+                make_frame_with_box(240, 160, 180, 110, [20, 20, 240, 255]),
             ),
         ];
 
@@ -430,7 +475,6 @@ mod tests {
 
         assert_eq!(captured, 6);
         assert_eq!(total, 6);
-        // 2 duplicate frames merged, so only 4 frames (including final flush) are encoded.
         assert_eq!(encoded, 3); // 3 emitted before finish(); finish emits the 4th.
 
         let delta_size = std::fs::metadata(&delta_path).unwrap().len();
@@ -448,6 +492,29 @@ mod tests {
             })
             .sum();
         assert_eq!(total_ms, 600);
+
+        // Verify frame 3 (box moved to x=180, y=110) retains opaque background at (0, 0)
+        // and places the red box (R=240, G=20, B=20) at the exact offset instead of (0, 0).
+        let last_buf = decoded[3].buffer();
+        let corner = last_buf.get_pixel(5, 5);
+        assert_eq!(corner[3], 255, "background corner must stay opaque");
+        assert!(
+            corner[0] < 100,
+            "red box must NOT be stamped at top-left (0, 0), got {corner:?}"
+        );
+        let box_px = last_buf.get_pixel(188, 118);
+        assert_eq!(box_px[3], 255);
+        assert!(
+            box_px[0] > 200 && box_px[1] < 60,
+            "expected red box at (188, 118), got {box_px:?}"
+        );
+
+        // Verify old box position (28, 28) was restored to background, not left behind.
+        let old_box_px = last_buf.get_pixel(28, 28);
+        assert!(
+            old_box_px[0] < 100,
+            "previous box at (28, 28) must be cleared, got {old_box_px:?}"
+        );
 
         let _ = std::fs::remove_file(&delta_path);
         let _ = std::fs::remove_file(&full_path);
