@@ -608,7 +608,7 @@ fn spawn_record_worker(
         let enc_w = rect.width as u32;
         let enc_h = rect.height as u32;
         let nv12_target =
-            (format == RecordFormat::Mp4).then(|| mp4_target_dimensions(enc_w, enc_h, 1920));
+            (format == RecordFormat::Mp4).then(|| mp4_target_dimensions(enc_w, enc_h, 2560));
         let initial_wants_nv12 = format == RecordFormat::Mp4
             && !include_cursor
             && !highlight_clicks.load(Ordering::Acquire)
@@ -658,7 +658,7 @@ fn spawn_record_worker(
                             enc_w,
                             enc_h,
                             init_fps,
-                            1920,
+                            2560,
                             aopts,
                         ) {
                             Ok(m) => RecorderSink::Mp4(m),

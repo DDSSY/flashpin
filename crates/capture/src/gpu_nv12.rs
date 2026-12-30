@@ -7,9 +7,10 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -141,6 +142,19 @@ impl GpuNv12Converter {
 
             // Disable automatic driver post-processing so screen text stays crisp.
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+            // Explicitly declare Full-range sRGB (0-255) input -> Studio-range BT.601 (16-235) NV12 output
+            // so drivers never guess wrong range/matrix and wash out whites/grays.
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                // Usage=0, RGB_Range=0 (0-255), YCbCr_Matrix=0 (BT.601), Nominal_Range=2 (0-255)
+                _bitfield: 2 << 4,
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                // Usage=0, RGB_Range=0, YCbCr_Matrix=0 (BT.601), Nominal_Range=1 (16-235)
+                _bitfield: 1 << 4,
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
 
             Ok(Self {
                 video_device,

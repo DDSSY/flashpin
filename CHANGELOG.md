@@ -4,6 +4,18 @@
 
 ---
 
+## [v2.2.2] - 2026-12-30
+
+### 修复与优化 (Fixes & Improvements)
+- **修复 MP4 录屏画面发白/褪色**：
+  - `GpuNv12Converter` 显式调用 `VideoProcessorSetStreamColorSpace`（`0–255` 全范围 sRGB）与 `VideoProcessorSetOutputColorSpace`（`16–235` BT.601 NV12），`Mp4Recorder` 在输入/输出媒体类型统一声明 `MF_MT_VIDEO_NOMINAL_RANGE`、`MF_MT_YUV_MATRIX`、`MF_MT_VIDEO_PRIMARIES` 与 `MF_MT_TRANSFER_FUNCTION`，避免播放器误判色阶导致发灰发白。
+- **提升 MP4 文字清晰度**：
+  - CPU `NV12` 缩放（`write_nv12_scaled`）从最近邻跳像素升级为定点双线性插值（`sample_bilinear_bgr`），并将 MP4 默认最大宽度上限从 `1920px` 提升至 `2560px`。
+- **减少 MP4 关键帧毛刺与体积**：
+  - 移除强制每秒插关键帧的 `MF_LOW_LATENCY`，显式设置 `MF_MT_MAX_KEYFRAME_SPACING` 为 `2s` GOP，并将目标码率调整为 `width * height * fps / 8`（`1–12 Mbps`）。
+
+---
+
 ## [v2.2.1] - 2026-12-24
 
 ### 修复与优化 (Fixes & Improvements)

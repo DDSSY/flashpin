@@ -8,14 +8,17 @@ use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MFSTARTUP_NOSOCKET, MF_LOW_LATENCY, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT601, MFSTARTUP_NOSOCKET, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_VERSION,
 };
 
 use crate::{CaptureError, CapturedImage, Result};
@@ -46,8 +49,12 @@ impl Default for Mp4AudioOptions {
 struct Nv12ScaleCache {
     src_w: u32,
     src_h: u32,
-    x_byte_offsets: Vec<usize>,
-    y_rows: Vec<usize>,
+    x0: Vec<usize>,
+    x1: Vec<usize>,
+    wx: Vec<u16>,
+    y0: Vec<usize>,
+    y1: Vec<usize>,
+    wy: Vec<u16>,
 }
 
 /// Computes the even-pixel target encoding dimensions for `Mp4Recorder` and GPU NV12 scaling.
@@ -173,6 +180,10 @@ impl Mp4Recorder {
         in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         if let Some(stride) = default_stride {
             let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         }
         Ok(in_type)
     }
@@ -185,11 +196,10 @@ impl Mp4Recorder {
         audio: Option<Mp4AudioOptions>,
     ) -> Result<(IMFSinkWriter, u32, bool, Option<u32>)> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 3)?;
+        MFCreateAttributes(&mut attrs, 2)?;
         if let Some(ref a) = attrs {
             let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
             let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
-            let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
         }
 
         let wide_path: Vec<u16> = output_path
@@ -204,8 +214,8 @@ impl Mp4Recorder {
         let out_type: IMFMediaType = MFCreateMediaType()?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        let bitrate = ((width as u64) * (height as u64) * (fps as u64) / 4)
-            .clamp(1_200_000, 14_000_000) as u32;
+        let bitrate = ((width as u64) * (height as u64) * (fps as u64) / 8)
+            .clamp(1_000_000, 12_000_000) as u32;
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
@@ -213,6 +223,12 @@ impl Mp4Recorder {
         out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         // eAVEncH264VProfile_Main = 77
         let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77);
+        // 2-second keyframe interval avoids 1s IDR bitrate spikes and stutter.
+        let _ = out_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, (fps as u32).max(15) * 2);
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
 
         let stream_index = sink_writer.AddStream(&out_type)?;
 
@@ -437,15 +453,39 @@ impl Mp4Recorder {
         if need_rebuild {
             let src_w = img.width.max(1) as usize;
             let src_h = img.height.max(1) as usize;
-            let x_byte_offsets = (0..w)
-                .map(|dx| ((dx * src_w) / w).min(src_w - 1) * 4)
-                .collect();
-            let y_rows = (0..h).map(|dy| ((dy * src_h) / h).min(src_h - 1)).collect();
+            let mut x0 = Vec::with_capacity(w);
+            let mut x1 = Vec::with_capacity(w);
+            let mut wx = Vec::with_capacity(w);
+            for dx in 0..w {
+                let fx = ((dx as f32 + 0.5) * (src_w as f32 / w as f32) - 0.5)
+                    .clamp(0.0, (src_w - 1) as f32);
+                let ix0 = fx.floor() as usize;
+                let ix1 = (ix0 + 1).min(src_w - 1);
+                x0.push(ix0 * 4);
+                x1.push(ix1 * 4);
+                wx.push(((fx - ix0 as f32) * 256.0).round().clamp(0.0, 256.0) as u16);
+            }
+            let mut y0 = Vec::with_capacity(h);
+            let mut y1 = Vec::with_capacity(h);
+            let mut wy = Vec::with_capacity(h);
+            for dy in 0..h {
+                let fy = ((dy as f32 + 0.5) * (src_h as f32 / h as f32) - 0.5)
+                    .clamp(0.0, (src_h - 1) as f32);
+                let iy0 = fy.floor() as usize;
+                let iy1 = (iy0 + 1).min(src_h - 1);
+                y0.push(iy0);
+                y1.push(iy1);
+                wy.push(((fy - iy0 as f32) * 256.0).round().clamp(0.0, 256.0) as u16);
+            }
             self.scale_cache = Some(Nv12ScaleCache {
                 src_w: img.width,
                 src_h: img.height,
-                x_byte_offsets,
-                y_rows,
+                x0,
+                x1,
+                wx,
+                y0,
+                y1,
+                wy,
             });
         }
         let cache = self.scale_cache.as_ref().unwrap();
@@ -602,6 +642,27 @@ fn write_nv12_direct(src_bgra: &[u8], w: usize, h: usize, y_plane: &mut [u8], uv
     }
 }
 
+#[inline(always)]
+fn sample_bilinear_bgr(
+    row_a: &[u8],
+    row_b: &[u8],
+    sx0: usize,
+    sx1: usize,
+    wx: u16,
+    wy: u16,
+) -> (i32, i32, i32) {
+    let iwx = 256 - wx as i32;
+    let wx = wx as i32;
+    let iwy = 256 - wy as i32;
+    let wy = wy as i32;
+    let ch = |c: usize| -> i32 {
+        let top = row_a[sx0 + c] as i32 * iwx + row_a[sx1 + c] as i32 * wx;
+        let bot = row_b[sx0 + c] as i32 * iwx + row_b[sx1 + c] as i32 * wx;
+        (top * iwy + bot * wy + 32_768) >> 16
+    };
+    (ch(0), ch(1), ch(2))
+}
+
 fn write_nv12_scaled(
     src_bgra: &[u8],
     src_w: usize,
@@ -614,10 +675,13 @@ fn write_nv12_scaled(
     let src_stride = src_w * 4;
     for y_pair in 0..(dst_h / 2) {
         let dy0 = y_pair * 2;
-        let row0_off = cache.y_rows[dy0] * src_stride;
-        let row1_off = cache.y_rows[dy0 + 1] * src_stride;
-        let src_row0 = &src_bgra[row0_off..row0_off + src_stride];
-        let src_row1 = &src_bgra[row1_off..row1_off + src_stride];
+        let dy1 = dy0 + 1;
+        let r0a = &src_bgra[cache.y0[dy0] * src_stride..(cache.y0[dy0] + 1) * src_stride];
+        let r0b = &src_bgra[cache.y1[dy0] * src_stride..(cache.y1[dy0] + 1) * src_stride];
+        let wy0 = cache.wy[dy0];
+        let r1a = &src_bgra[cache.y0[dy1] * src_stride..(cache.y0[dy1] + 1) * src_stride];
+        let r1b = &src_bgra[cache.y1[dy1] * src_stride..(cache.y1[dy1] + 1) * src_stride];
+        let wy1 = cache.wy[dy1];
 
         let (y_top, y_rest) = y_plane[dy0 * dst_w..].split_at_mut(dst_w);
         let y_bot = &mut y_rest[..dst_w];
@@ -625,22 +689,26 @@ fn write_nv12_scaled(
 
         for x_pair in 0..(dst_w / 2) {
             let dx = x_pair * 2;
-            let sx0 = cache.x_byte_offsets[dx];
-            let sx1 = cache.x_byte_offsets[dx + 1];
-
-            let b00 = src_row0[sx0] as i32;
-            let g00 = src_row0[sx0 + 1] as i32;
-            let r00 = src_row0[sx0 + 2] as i32;
-            let b01 = src_row0[sx1] as i32;
-            let g01 = src_row0[sx1 + 1] as i32;
-            let r01 = src_row0[sx1 + 2] as i32;
-
-            let b10 = src_row1[sx0] as i32;
-            let g10 = src_row1[sx0 + 1] as i32;
-            let r10 = src_row1[sx0 + 2] as i32;
-            let b11 = src_row1[sx1] as i32;
-            let g11 = src_row1[sx1 + 1] as i32;
-            let r11 = src_row1[sx1 + 2] as i32;
+            let (b00, g00, r00) =
+                sample_bilinear_bgr(r0a, r0b, cache.x0[dx], cache.x1[dx], cache.wx[dx], wy0);
+            let (b01, g01, r01) = sample_bilinear_bgr(
+                r0a,
+                r0b,
+                cache.x0[dx + 1],
+                cache.x1[dx + 1],
+                cache.wx[dx + 1],
+                wy0,
+            );
+            let (b10, g10, r10) =
+                sample_bilinear_bgr(r1a, r1b, cache.x0[dx], cache.x1[dx], cache.wx[dx], wy1);
+            let (b11, g11, r11) = sample_bilinear_bgr(
+                r1a,
+                r1b,
+                cache.x0[dx + 1],
+                cache.x1[dx + 1],
+                cache.wx[dx + 1],
+                wy1,
+            );
 
             y_top[dx] = rgb_to_y(r00, g00, b00);
             y_top[dx + 1] = rgb_to_y(r01, g01, b01);
